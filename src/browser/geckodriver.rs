@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::{
     client::Backend,
-    common::{post_form_url, proves_clearance, scrub_user_agent},
+    common::{has_new_clearance, post_form_url, scrub_user_agent},
     display::Display,
     orphan::kill_by_profile,
     proxy,
@@ -418,7 +418,7 @@ impl Page for Geckodriver {
 
     /// Mostly waiting: Camoufox passes most checks by itself. The checkbox of
     /// an interactive challenge gets a click from time to time.
-    async fn solve_challenge(&mut self) -> Result<()> {
+    async fn solve_challenge(&mut self, before: Option<&[Cookie]>) -> Result<()> {
         self.wiggle_mouse().await;
         let (mut clicks, mut passed) = (0, false);
         for attempt in 0..SOLVE_SECONDS {
@@ -431,14 +431,15 @@ impl Page for Geckodriver {
                 self.tick_checkbox().await;
             }
             if attempt % 5 == 4 {
-                // Between passing and the next page there is a moment with both,
-                // but not two in a row.
-                let cookies = self.session()?.cookies().await.unwrap_or_default();
-                if cookies.iter().any(|cookie| proves_clearance(&cookie.name)) {
-                    if passed {
+                if let Some(before) = before {
+                    // Between passing and the next page there is a moment with
+                    // both, but not two in a row.
+                    let now = self.session()?.cookies().await.unwrap_or_default();
+                    let has_passed = has_new_clearance(before, &now);
+                    if passed && has_passed {
                         bail!("the challenge has passed, but no page has come after it");
                     }
-                    passed = true;
+                    passed = has_passed;
                 }
                 self.wiggle_mouse().await;
             }

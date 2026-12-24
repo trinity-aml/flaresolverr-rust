@@ -226,7 +226,7 @@ impl<E: Engine> Page for Chromium<E> {
         solver::present(&self.engine).await
     }
 
-    async fn solve_challenge(&mut self) -> Result<()> {
+    async fn solve_challenge(&mut self, _: Option<&[Cookie]>) -> Result<()> {
         solver::solve(&self.engine).await
     }
 

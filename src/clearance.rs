@@ -2,7 +2,8 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    net::IpAddr,
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
@@ -24,6 +25,9 @@ const PREFIXES: [&str; 3] = ["cf_", "__cf", "__ddg"];
 pub struct Clearance {
     pub user_agent: String,
     pub cookies: Vec<Cookie>,
+    /// The address of the site where it was accepted from us, once that is known.
+    /// See `Service::send_cleared`.
+    pub accepted_at: OnceLock<IpAddr>,
 }
 
 impl Clearance {
@@ -44,6 +48,7 @@ impl Clearance {
         let clearance = Clearance {
             user_agent: solution.user_agent.clone(),
             cookies: solution.cookies.iter().filter(ours).cloned().collect(),
+            accepted_at: OnceLock::new(),
         };
         let mut cookies = clearance.cookies.iter();
         let is_proof = cookies.any(|cookie| proves_clearance(&cookie.name));

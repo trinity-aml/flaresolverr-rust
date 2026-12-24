@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{
-    common::{ACCESS_DENIED_SELECTORS, ACCESS_DENIED_TITLES, proves_clearance},
+    common::{ACCESS_DENIED_SELECTORS, ACCESS_DENIED_TITLES, has_new_clearance},
     types::{Cookie, DocumentResponse, Request, Resolved, Solution, Widget},
     widget,
 };
@@ -33,7 +33,10 @@ pub trait Page: Send {
     /// A PNG in base64.
     async fn screenshot(&mut self) -> Result<String>;
     async fn challenge_present(&mut self) -> Result<bool>;
-    async fn solve_challenge(&mut self) -> Result<()>;
+    /// Returns once the challenge is gone. With `before`, the cookies from before
+    /// it, it may give up as soon as there is a new clearance but no page: then
+    /// the caller wants nothing else.
+    async fn solve_challenge(&mut self, before: Option<&[Cookie]>) -> Result<()>;
     /// Whether the page has finished parsing; one probe, no waiting.
     async fn document_ready(&mut self) -> Result<bool>;
     /// `None` when the backend cannot tell; the status then stays 200.
@@ -110,11 +113,6 @@ async fn navigate(page: &mut dyn Page, req: &Request) -> Result<()> {
     Ok(())
 }
 
-async fn has_clearance(page: &mut dyn Page, url: &str) -> bool {
-    let cookies = page.cookies(url).await.unwrap_or_default();
-    cookies.iter().any(|cookie| proves_clearance(&cookie.name))
-}
-
 async fn solve_widget(page: &mut dyn Page, req: &Request, widget: &Widget) -> Result<Resolved> {
     if let Err(err) = page.set_media_blocked(false).await {
         tracing::debug!(err = format!("{err:#}"), "clear media block list failed");
@@ -174,10 +172,21 @@ pub async fn resolve_page(page: &mut dyn Page, req: &Request, log_html: bool) ->
 
     let mut message = MESSAGE_NOT_DETECTED;
     if page.challenge_present().await.context("detect challenge")? {
-        if let Err(err) = page.solve_challenge().await {
+        let before = match req.return_only_cookies {
+            true => Some(page.cookies(&req.url).await.unwrap_or_default()),
+            false => None,
+        };
+        if let Err(err) = page.solve_challenge(before.as_deref()).await {
             // Behind it may be a file. Then the browser saves that and goes on
             // showing the challenge, though it has passed.
-            if !req.return_only_cookies || !has_clearance(page, &req.url).await {
+            let has_passed = match &before {
+                Some(before) => {
+                    let now = page.cookies(&req.url).await.unwrap_or_default();
+                    has_new_clearance(before, &now)
+                }
+                None => false,
+            };
+            if !has_passed {
                 return Err(err.context("solve challenge"));
             }
             tracing::debug!("the challenge has passed, but there is no page behind it");
@@ -250,7 +259,9 @@ pub mod testing {
         pub denied: Option<&'static str>,
         pub challenge: bool,
         pub solve_fails: bool,
-        pub cookie: &'static str,
+        /// The name and value of the only cookie, and what it is after solving.
+        pub cookie: (&'static str, &'static str),
+        pub solved_cookie: Option<(&'static str, &'static str)>,
         pub response: Option<DocumentResponse>,
         pub response_fails: bool,
         pub not_ready_for: usize,
@@ -319,7 +330,8 @@ pub mod testing {
         async fn cookies(&mut self, _: &str) -> Result<Vec<Cookie>> {
             self.calls.push("cookies");
             Ok(vec![Cookie {
-                name: self.cookie.into(),
+                name: self.cookie.0.into(),
+                value: self.cookie.1.into(),
                 ..Cookie::default()
             }])
         }
@@ -331,9 +343,10 @@ pub mod testing {
             self.calls.push("challenge_present");
             Ok(self.challenge)
         }
-        async fn solve_challenge(&mut self) -> Result<()> {
+        async fn solve_challenge(&mut self, _: Option<&[Cookie]>) -> Result<()> {
             self.calls.push("solve");
             tokio::time::sleep(self.solve_time).await;
+            self.cookie = self.solved_cookie.unwrap_or(self.cookie);
             match self.solve_fails {
                 true => Err(anyhow!("boom")),
                 false => Ok(()),
@@ -438,15 +451,19 @@ mod tests {
 
     #[tokio::test]
     async fn cookies_are_enough_when_a_file_is_behind_the_challenge() {
+        let old = ("cf_clearance", "old");
         for (cookie, return_only_cookies, passes) in [
-            ("cf_clearance", true, true),
-            ("cf_clearance", false, false),
-            ("__cf_bm", true, false),
+            (("cf_clearance", "new"), true, true),
+            (("cf_clearance", "new"), false, false),
+            (("__cf_bm", "new"), true, false),
+            // The site has just refused this one.
+            (old, true, false),
         ] {
             let mut page = FakePage {
                 challenge: true,
                 solve_fails: true,
-                cookie,
+                cookie: old,
+                solved_cookie: Some(cookie),
                 ..FakePage::default()
             };
             let request = Request {
@@ -454,7 +471,7 @@ mod tests {
                 ..Request::default()
             };
             let got = run(&mut page, request).await;
-            assert_eq!(got.is_ok(), passes, "{cookie} {return_only_cookies}");
+            assert_eq!(got.is_ok(), passes, "{cookie:?} {return_only_cookies}");
         }
     }
 

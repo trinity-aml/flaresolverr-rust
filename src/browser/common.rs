@@ -6,6 +6,8 @@ use regex::Regex;
 use serde_json::Value;
 use url::Url;
 
+use super::types::Cookie;
+
 pub const ACCESS_DENIED_TITLES: [&str; 2] = ["Access denied", "Attention Required! | Cloudflare"];
 
 pub const ACCESS_DENIED_SELECTORS: [&str; 2] = [
@@ -185,6 +187,14 @@ pub fn cookie_path(path: &str) -> &str {
 /// come without one.
 pub fn proves_clearance(name: &str) -> bool {
     name == "cf_clearance" || name.starts_with("__ddg")
+}
+
+/// Whether there is a proof now that was not there `before` the challenge. An old
+/// one counts for nothing: the site has just refused it.
+pub fn has_new_clearance(before: &[Cookie], now: &[Cookie]) -> bool {
+    let same = |a: &Cookie, b: &Cookie| a.name == b.name && a.value == b.value;
+    let mut proofs = now.iter().filter(|cookie| proves_clearance(&cookie.name));
+    proofs.any(|cookie| !before.iter().any(|old| same(old, cookie)))
 }
 
 #[cfg(test)]

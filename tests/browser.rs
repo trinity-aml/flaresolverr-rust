@@ -317,6 +317,24 @@ async fn brings_the_cookies_from_a_download(browser: Browser) {
     assert!(next.unwrap().solution.response.contains("solved"));
 }
 
+/// The site has just refused it, so it must not pass for a solution.
+async fn an_old_cookie_is_no_solution(browser: Browser) {
+    let lab = Lab::start(browser).await;
+    let old = Cookie {
+        name: "cf_clearance".into(),
+        value: "old".into(),
+        ..Cookie::default()
+    };
+    let got = lab.get("/hopeless", |request| {
+        request.cookies = vec![old];
+        request.return_only_cookies = true;
+    });
+    let got = got.await;
+    lab.client.close().await;
+    let err = got.expect_err("nothing was solved");
+    assert!(format!("{err:#}").contains("challenge"), "{err:#}");
+}
+
 /// Everything is the other way round there, the checkbox too.
 async fn clicks_a_challenge_in_hebrew(browser: Browser) {
     let lab = Lab::start_in("he-IL", browser).await;
@@ -412,6 +430,12 @@ macro_rules! tests {
             #[ignore = "starts a real browser"]
             async fn brings_the_cookies_from_a_download() {
                 super::brings_the_cookies_from_a_download($browser).await;
+            }
+
+            #[tokio::test]
+            #[ignore = "starts a real browser"]
+            async fn an_old_cookie_is_no_solution() {
+                super::an_old_cookie_is_no_solution($browser).await;
             }
 
             #[tokio::test]

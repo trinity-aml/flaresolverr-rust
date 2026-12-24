@@ -5,7 +5,12 @@
 //! with the browser's cookies and user agent. The names of the headers are those
 //! of CloudflareBypassForScraping.
 
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::Mutex,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -28,10 +33,12 @@ const PROXY: &str = "x-proxy";
 const BYPASS_CACHE: &str = "x-bypass-cache";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same for one address of a site that has others.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Between two pieces of an answer; a download may take as long as it likes.
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Clients to keep, one for each proxy, for the sake of their open connections.
+/// Clients to keep, one for each route, for the sake of their open connections.
 const MAX_CLIENTS: usize = 64;
 
 /// Headers that concern one connection only, in both directions.
@@ -193,6 +200,10 @@ enum Refusal {
     Block,
 }
 
+fn is_refused(response: &reqwest::Response) -> bool {
+    refusal(response.status(), response.headers()).is_some()
+}
+
 /// `None` for an answer of the site itself, which may be a 403 as well.
 fn refusal(status: StatusCode, headers: &HeaderMap) -> Option<Refusal> {
     let has = |name: &str, start: &str| {
@@ -230,32 +241,153 @@ pub fn answer(response: reqwest::Response) -> Response {
     answer
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Route {
+    Any(Option<Proxy>),
+    /// To one of the addresses that a host has, without a proxy.
+    Address(String, IpAddr),
+}
+
 #[derive(Default)]
 pub struct Clients {
-    clients: Mutex<HashMap<Option<Proxy>, reqwest::Client>>,
+    clients: Mutex<HashMap<Route, reqwest::Client>>,
+    /// Those of every site.
+    #[cfg(test)]
+    addresses: Vec<IpAddr>,
 }
 
 impl Clients {
-    fn get(&self, proxy: Option<&Proxy>) -> Result<reqwest::Client> {
-        let key = proxy.cloned();
+    fn get(&self, route: Route) -> Result<reqwest::Client> {
         let mut clients = self.clients.lock().unwrap();
-        if let Some(client) = clients.get(&key) {
+        if let Some(client) = clients.get(&route) {
             return Ok(client.clone());
         }
-        let client = proxy::http_client(proxy)?
+        let builder = match &route {
+            Route::Any(proxy) => {
+                proxy::http_client(proxy.as_ref())?.connect_timeout(CONNECT_TIMEOUT)
+            }
+            // The port is that of the URL.
+            Route::Address(host, address) => proxy::http_client(None)?
+                .resolve(host, SocketAddr::new(*address, 0))
+                .connect_timeout(ADDRESS_TIMEOUT),
+        };
+        let client = builder
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .build()?;
         if clients.len() >= MAX_CLIENTS {
             clients.clear();
         }
-        clients.insert(key, client.clone());
+        clients.insert(route, client.clone());
         Ok(client)
+    }
+
+    /// Empty if they cannot be found, or if the URL has one instead of a name.
+    async fn addresses(&self, url: &Url) -> Vec<IpAddr> {
+        #[cfg(test)]
+        if !self.addresses.is_empty() {
+            return self.addresses.clone();
+        }
+        let Some(host) = url.domain() else {
+            return Vec::new();
+        };
+        let mut addresses = Vec::new();
+        if let Ok(found) = tokio::net::lookup_host((host, 0)).await {
+            for address in found.map(|found| found.ip().to_canonical()) {
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+            }
+        }
+        addresses
     }
 }
 
 impl Service {
+    async fn send_to(
+        &self,
+        address: IpAddr,
+        call: &Call,
+        url: &Url,
+        clearance: Option<&Clearance>,
+    ) -> Result<reqwest::Response> {
+        let host = url.host_str().unwrap_or_default().to_string();
+        let client = self.clients.get(Route::Address(host, address))?;
+        call.send(&client, url, clearance).await
+    }
+
+    /// Goes to where `clearance` is known to count, if there is such a place, and
+    /// finds out otherwise.
+    async fn send(
+        &self,
+        call: &Call,
+        url: &Url,
+        proxy: Option<&Proxy>,
+        clearance: Option<&Clearance>,
+    ) -> Result<reqwest::Response> {
+        if let Some(address) = clearance.and_then(|known| known.accepted_at.get()) {
+            match self.send_to(*address, call, url, clearance).await {
+                Err(err) if is_connect(&err) => {
+                    tracing::debug!(%address, "the site is no longer there");
+                }
+                sent => return sent,
+            }
+        }
+        let client = self.clients.get(Route::Any(proxy.cloned()));
+        let client = client.context("unusable proxy")?;
+        let response = call.send(&client, url, clearance).await?;
+        if let (Some(clearance), None) = (clearance, proxy)
+            && !is_refused(&response)
+            && let Some(used) = response.remote_addr().map(|used| used.ip().to_canonical())
+            // It is that of a proxy if the environment names one.
+            && self.clients.addresses(url).await.contains(&used)
+        {
+            let _ = clearance.accepted_at.set(used);
+        }
+        Ok(response)
+    }
+
+    /// Sends the cookies that a browser has just got.
+    ///
+    /// They count for the address it had, and that can depend on where it
+    /// connected to: many providers have several public addresses for their
+    /// customers and choose one by the destination. The site has several addresses
+    /// too, and the browser does not tell which one it took. So if the cookies are
+    /// not accepted, the others get their turn, and the right one is remembered.
+    async fn send_cleared(
+        &self,
+        call: &Call,
+        url: &Url,
+        proxy: Option<&Proxy>,
+        clearance: &Clearance,
+    ) -> Result<reqwest::Response> {
+        let first = self.send(call, url, proxy, Some(clearance)).await?;
+        if !is_refused(&first) {
+            return Ok(first);
+        }
+        let used = first.remote_addr().map(|used| used.ip().to_canonical());
+        let mut others = match proxy {
+            None => self.clients.addresses(url).await,
+            Some(_) => Vec::new(),
+        };
+        others.retain(|address| Some(*address) != used);
+        for address in others {
+            match self.send_to(address, call, url, Some(clearance)).await {
+                Ok(response) if !is_refused(&response) => {
+                    let _ = clearance.accepted_at.set(address);
+                    return Ok(response);
+                }
+                Ok(_) => {}
+                Err(err) => tracing::debug!(%address, err = format!("{err:#}"), "no answer"),
+            }
+        }
+        tracing::warn!(
+            host = url.host_str(),
+            "the site does not accept the browser's cookies from another program"
+        );
+        Ok(first)
+    }
+
     /// Call it like [`Service::run`]: it may start a browser.
     pub async fn forward(
         &self,
@@ -267,12 +399,11 @@ impl Service {
         let config = self.config();
         let proxy = choose_proxy(target.proxy.as_ref(), config.proxy.as_ref());
         let proxy = proxy.as_ref();
-        let client = self.clients.get(proxy).context("unusable proxy")?;
         if target.fresh {
             self.clearances.forget(url.as_str(), proxy);
         }
         let known = self.clearances.get(url.as_str(), proxy);
-        let sent = call.send(&client, url, known.as_deref());
+        let sent = self.send(call, url, proxy, known.as_deref());
         let response = ctx.run(sent).await??;
         match refusal(response.status(), response.headers()) {
             Some(Refusal::Challenge) => {}
@@ -283,16 +414,14 @@ impl Service {
         // whatever it does.
         drop(response);
         let clearance = self.clear(ctx, url, proxy, known.as_ref()).await?;
-        let sent = call.send(&client, url, Some(&clearance));
-        let response = ctx.run(sent).await??;
-        if refusal(response.status(), response.headers()).is_some() {
-            tracing::warn!(
-                host = url.host_str(),
-                "the site does not accept the browser's cookies from another program"
-            );
-        }
-        Ok(response)
+        ctx.run(self.send_cleared(call, url, proxy, &clearance))
+            .await?
     }
+}
+
+fn is_connect(err: &anyhow::Error) -> bool {
+    let err = err.downcast_ref::<reqwest::Error>();
+    err.is_some_and(reqwest::Error::is_connect)
 }
 
 #[cfg(test)]
@@ -448,6 +577,58 @@ mod tests {
             // A cookie that no longer works is replaced.
             assert_eq!(launches(&factory), browsers);
         }
+    }
+
+    /// A provider may give its customer another public address for each address of
+    /// the site, and the cookies count for only one of them.
+    #[tokio::test]
+    async fn the_cookies_go_where_they_are_accepted() {
+        let site = |name: &'static str, accepts: bool, visits: Arc<Mutex<Vec<&'static str>>>| {
+            Router::new().fallback(move |request: Request| async move {
+                visits.lock().unwrap().push(name);
+                let cookies = request.headers().get("cookie").cloned();
+                let known = cookies.is_some_and(|value| value == "cf_clearance=ok");
+                match known && accepts {
+                    true => name.into_response(),
+                    false => {
+                        let mark = [("cf-mitigated", "challenge")];
+                        (StatusCode::FORBIDDEN, mark).into_response()
+                    }
+                }
+            })
+        };
+        let one = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = one.local_addr().unwrap().port();
+        let Ok(two) = TcpListener::bind(("127.0.0.2", port)).await else {
+            // Only Linux and Windows have more than one address here.
+            return;
+        };
+        let visits: Arc<Mutex<Vec<&str>>> = Arc::default();
+        let (app_one, app_two) = (
+            site("one", false, visits.clone()),
+            site("two", true, visits.clone()),
+        );
+        tokio::spawn(async move { axum::serve(one, app_one).await });
+        tokio::spawn(async move { axum::serve(two, app_two).await });
+
+        let (service, factory) = service("ok");
+        let mut service = Arc::into_inner(service).unwrap();
+        // Nobody is at the second.
+        let addresses = ["127.0.0.1", "127.0.0.3", "127.0.0.2"];
+        service.clients.addresses = addresses.map(|address| address.parse().unwrap()).into();
+        let host = format!("http://localhost:{port}");
+        let post = call(&[("x-hostname", &host)], "x=1");
+        for _ in 0..2 {
+            let got = forward(&service, &post, "/").await.unwrap();
+            assert_eq!(
+                (got.status(), text(got).await),
+                (StatusCode::OK, "two".into())
+            );
+        }
+        assert_eq!(launches(&factory), 1);
+        // Without the cookies, with them, and then the second request, which goes
+        // straight to the right address.
+        assert_eq!(*visits.lock().unwrap(), ["one", "one", "two", "two"]);
     }
 
     #[tokio::test]

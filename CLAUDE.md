@@ -48,6 +48,8 @@ the host and renders the widget there.
 **Forwarding.** `server::forwarded` takes every request with `x-hostname` before the routes see it, whatever its path.
 `forward.rs` sends it with plain HTTP and asks for a browser only after a challenge; `clearance.rs` keeps the cookies of
 solved challenges for it and for `useCache`. `forward::refusal` tells a challenge from the site's own 403.
+Cookies count for the public address the browser had, and behind some providers that depends on which address of the site
+it connected to. So `send_cleared` tries all of them and remembers the one that accepts.
 
 **Cancellation.** `ctx.run(future)` cancels by dropping the future, on a timeout or when the client hangs up. So
 cleanup never runs inside it: `launch` and `Running` call `close`/`tidy` outside, with their own limits. A backend's
