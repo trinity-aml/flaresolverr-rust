@@ -1,0 +1,20 @@
+[Unit]
+Description=FlareSolverr (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=flaresolverr
+Group=flaresolverr
+WorkingDirectory=/opt/flaresolverr
+# Drivers are cached in $HOME/.cache, and browsers want a home as well.
+Environment=HOME=/var/lib/flaresolverr
+ExecStart=/opt/flaresolverr/flaresolverr
+Restart=always
+RestartSec=3
+# Requests get 30 seconds to finish, then the browsers are closed.
+TimeoutStopSec=75
+
+[Install]
+WantedBy=multi-user.target
