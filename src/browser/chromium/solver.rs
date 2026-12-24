@@ -96,10 +96,19 @@ async fn cleared(engine: &dyn Engine, budget: Duration) -> bool {
     wait_gone(engine, budget).await.unwrap_or(false)
 }
 
+/// Whether the challenge has given way to another page, or is just doing so.
+async fn passed(engine: &dyn Engine) -> bool {
+    !present(engine).await.unwrap_or(false)
+}
+
 /// One round of clicking, most specific target first. It stops when the
 /// challenge clears, and does not touch anything else once the widget's
 /// checkbox is ticked: a second click would untick it.
+///
+/// A challenge may also pass by itself at any moment. What is on screen then is
+/// the site's own page, where a click could follow a link or submit a form.
 async fn click_verify(engine: &dyn Engine, tabs: i64) {
+    let challenged = present(engine).await.unwrap_or(false);
     log_state(engine, "before clicking").await;
 
     match engine.tick_checkbox().await {
@@ -114,6 +123,9 @@ async fn click_verify(engine: &dyn Engine, tabs: i64) {
         Ok(targets) => targets,
         Err(err) => return log_failure("collecting targets", &err),
     };
+    if challenged && passed(engine).await {
+        return;
+    }
     for (step, wanted) in [
         ("page checkbox", unticked as fn(&ClickTarget) -> bool),
         ("iframe", is_challenge_iframe),
@@ -131,12 +143,12 @@ async fn click_verify(engine: &dyn Engine, tabs: i64) {
         }
     }
     // These two aim at whatever can have the focus, hence last.
-    match click_tabbable(engine, tabs).await {
+    match click_tabbable(engine, tabs, challenged).await {
         Ok(true) if cleared(engine, CLEAR_WAIT).await => return,
         Ok(_) => {}
         Err(err) => log_failure("tab stop", &err),
     }
-    if let Err(err) = press_keys(engine, tabs).await {
+    if let Err(err) = press_keys(engine, tabs, challenged).await {
         log_failure("keyboard", &err);
     }
     log_state(engine, "after clicking").await;
@@ -167,8 +179,11 @@ async fn collect_targets(engine: &dyn Engine) -> Result<Vec<ClickTarget>> {
 }
 
 /// Puts the focus on the `tabs`-th tab stop and clicks it.
-async fn click_tabbable(engine: &dyn Engine, tabs: i64) -> Result<bool> {
+async fn click_tabbable(engine: &dyn Engine, tabs: i64, challenged: bool) -> Result<bool> {
     let stops = tabbable(&collect_targets(engine).await?);
+    if challenged && passed(engine).await {
+        return Ok(false);
+    }
     let index = (tabs.max(1) as usize - 1).min(stops.len().saturating_sub(1));
     let Some(target) = stops.get(index) else {
         return Ok(false);
@@ -182,7 +197,10 @@ async fn click_tabbable(engine: &dyn Engine, tabs: i64) -> Result<bool> {
 }
 
 /// Tab up to the control, then Space.
-async fn press_keys(engine: &dyn Engine, tabs: i64) -> Result<()> {
+async fn press_keys(engine: &dyn Engine, tabs: i64, challenged: bool) -> Result<()> {
+    if challenged && passed(engine).await {
+        return Ok(());
+    }
     engine.cdp("Page.bringToFront", json!({})).await?;
     engine
         .cdp(
@@ -192,6 +210,9 @@ async fn press_keys(engine: &dyn Engine, tabs: i64) -> Result<()> {
         .await?;
     engine.evaluate(FOCUS_PAGE).await?;
     sleep(Duration::from_secs(5)).await;
+    if challenged && passed(engine).await {
+        return Ok(());
+    }
     for _ in 0..tabs.max(1) {
         press(engine, "Tab", "Tab", 9, "").await?;
         sleep(Duration::from_millis(100)).await;
@@ -259,4 +280,108 @@ async fn log_state(engine: &dyn Engine, stage: &str) {
         tab_stops = ?summarize_all(&tabbable(&targets)),
         "challenge state: {stage}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::browser::{
+        chromium::DocumentResponse,
+        types::{BrowserConfig, Cookie},
+    };
+
+    /// A challenge that passes by itself while the solver looks for a checkbox,
+    /// or a page without a challenge. The page then has a link to click.
+    struct FakePage {
+        challenge: Mutex<bool>,
+        /// The DevTools commands that press something.
+        pressed: Mutex<Vec<String>>,
+    }
+
+    impl FakePage {
+        fn new(challenge: bool) -> FakePage {
+            FakePage {
+                challenge: Mutex::new(challenge),
+                pressed: Mutex::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Engine for FakePage {
+        async fn evaluate(&self, expression: &str) -> Result<Value> {
+            let challenge = *self.challenge.lock().unwrap();
+            Ok(if expression == *scripts::CHALLENGE_PRESENT {
+                challenge.into()
+            } else if expression == scripts::CLICK_TARGETS && !challenge {
+                json!([{"kind": "a", "tag": "a", "text": "Forum", "tabIndex": 0,
+                        "left": 10, "top": 10, "width": 100, "height": 20, "visible": true}])
+            } else if expression == scripts::CLICK_TARGETS {
+                json!([])
+            } else {
+                Value::Null
+            })
+        }
+
+        async fn cdp(&self, method: &str, params: Value) -> Result<Value> {
+            let kind = params["type"].as_str().unwrap_or_default();
+            if ["mousePressed", "keyDown"].contains(&kind) {
+                self.pressed.lock().unwrap().push(method.to_owned());
+            }
+            Ok(Value::Null)
+        }
+
+        async fn tick_checkbox(&self) -> Result<bool> {
+            *self.challenge.lock().unwrap() = false;
+            Ok(false)
+        }
+
+        async fn challenge_frame(&self) -> Result<Option<ClickTarget>> {
+            Ok(None)
+        }
+
+        async fn start(&mut self) -> Result<()> {
+            unimplemented!()
+        }
+        async fn tidy(&self) {}
+        async fn close(&mut self) {}
+        fn config(&self) -> &BrowserConfig {
+            unimplemented!()
+        }
+        fn headless(&self) -> bool {
+            false
+        }
+        async fn navigate(&self, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn cookies(&self, _: &str) -> Result<Vec<Cookie>> {
+            unimplemented!()
+        }
+        async fn set_cookies(&self, _: &str, _: &[Cookie]) -> Result<()> {
+            unimplemented!()
+        }
+        async fn document_response(&self, _: &str) -> Result<Option<DocumentResponse>> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leaves_the_page_behind_a_challenge_alone() {
+        let page = FakePage::new(true);
+        click_verify(&page, 1).await;
+        assert!(page.pressed.lock().unwrap().is_empty());
+    }
+
+    /// The widget of a form is no challenge, and has to be clicked all the same.
+    #[tokio::test(start_paused = true)]
+    async fn clicks_a_page_without_a_challenge() {
+        let page = FakePage::new(false);
+        click_verify(&page, 1).await;
+        assert!(!page.pressed.lock().unwrap().is_empty());
+    }
 }
