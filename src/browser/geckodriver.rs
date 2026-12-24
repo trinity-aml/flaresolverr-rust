@@ -142,6 +142,11 @@ impl Geckodriver {
         if let Some(language) = language {
             prefs["intl.accept_languages"] = language.into();
         }
+        if self.proxy.as_ref().is_some_and(Proxy::is_set) {
+            // WebRTC would go past the proxy over UDP and tell any page the
+            // real IP.
+            prefs["media.peerconnection.ice.proxy_only"] = true.into();
+        }
         prefs
     }
 
@@ -439,9 +444,14 @@ impl Page for Geckodriver {
         self.session()?.evaluate(scripts::DOCUMENT_READY).await
     }
 
-    /// geckodriver has no way to read the status.
-    async fn document_response(&mut self, _: &str) -> Result<Option<DocumentResponse>> {
-        Ok(None)
+    /// Without headers: geckodriver has no way to read them.
+    async fn document_response(&mut self, url: &str) -> Result<Option<DocumentResponse>> {
+        let status = self.session()?.evaluate(scripts::RESPONSE_STATUS).await?;
+        Ok(Some(DocumentResponse {
+            url: url.to_owned(),
+            status,
+            ..DocumentResponse::default()
+        }))
     }
 
     /// Takes a token that is already there even if the request did not ask for
@@ -504,6 +514,7 @@ mod tests {
         assert_eq!(got["prefs"]["intl.accept_languages"], "de-DE");
         assert!(got["prefs"]["permissions.default.image"].is_null());
         assert!(got["prefs"]["general.useragent.override"].is_null());
+        assert!(got["prefs"]["media.peerconnection.ice.proxy_only"].is_null());
 
         backend.disable_media = true;
         backend.config.startup_user_agent = "UA/1".into();
@@ -524,6 +535,8 @@ mod tests {
         assert_eq!(got["proxy"]["httpProxy"], "p.test:3128");
         assert_eq!(got["proxy"]["sslProxy"], "p.test:3128");
         assert!(got["webSocketUrl"].is_null());
+        let prefs = &got["moz:firefoxOptions"]["prefs"];
+        assert_eq!(prefs["media.peerconnection.ice.proxy_only"], true);
 
         proxy.username = "user".into();
         let got = backend(Some(proxy.clone()))

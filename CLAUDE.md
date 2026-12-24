@@ -63,6 +63,8 @@ and closes all sessions; only host and port need a restart.
   `startup_user_agent` reaches a browser.
 - On Linux `headless: true` means a visible browser on Xvfb or `$DISPLAY`. Real headless mode is the fallback.
 - An unusable proxy is an error. Never go on without it: the traffic would leave over the real IP.
+- With a proxy, Chrome gets `--webrtc-ip-handling-policy`. The better known `--force-webrtc-ip-handling-policy` was
+  measured to do nothing: WebRTC still went past the proxy.
 - `--no-zygote` keeps every finished renderer alive (some 230 MB each). Do not add it.
 - `--disable-backgrounding-occluded-windows` is needed when Chrome is started directly: its window is off-screen, and
   pages would otherwise be hidden and never answer mouse events.

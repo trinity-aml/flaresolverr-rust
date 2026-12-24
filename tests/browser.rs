@@ -85,6 +85,19 @@ fn site(request: &HttpRequest) -> Response {
             "<script>setTimeout(() => {{ {PASS} }}, 2000)</script>"
         )),
         ("site.test", "/hopeless") => challenge("<p>Checking your browser</p>"),
+        ("site.test", "/missing") => {
+            (StatusCode::NOT_FOUND, Html("<title>Nothing</title>")).into_response()
+        }
+        // `?<port>` is that of the STUN server.
+        ("site.test", "/webrtc") => Html(format!(
+            r#"<title>Call</title><p id="state"></p><script>
+            const peer = new RTCPeerConnection({{iceServers: [{{urls: 'stun:127.0.0.1:{port}'}}]}});
+            peer.createDataChannel('data');
+            peer.createOffer().then(offer => peer.setLocalDescription(offer))
+                .then(() => state.textContent = 'gathering');</script>"#,
+            port = request.uri().query().unwrap_or_default(),
+        ))
+        .into_response(),
         ("site.test", path) => Html(format!(
             r#"<title>Page</title><p>{path} cookies: {cookies}</p><p id="state"></p><script>
             let frames = 0;
@@ -199,6 +212,27 @@ async fn reads_a_page(browser: Browser) {
     assert!(!user_agent.contains("Headless"), "{user_agent}");
 }
 
+async fn reports_the_status(browser: Browser) {
+    let lab = Lab::start(browser).await;
+    let got = lab.get("/missing", |_| {}).await;
+    lab.client.close().await;
+    assert_eq!(got.unwrap().solution.status, 404);
+}
+
+/// WebRTC goes over UDP, past the proxy, and would show a site the real address.
+async fn keeps_webrtc_behind_the_proxy(browser: Browser) {
+    let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = stun.local_addr().unwrap().port();
+    let lab = Lab::start(browser).await;
+    let path = format!("/webrtc?{port}");
+    let got = lab.get(&path, |request| request.wait_in_seconds = 3).await;
+    lab.client.close().await;
+    let page = got.unwrap().solution.response;
+    assert!(page.contains(">gathering<"), "{page}");
+    let leaked = stun.try_recv(&mut [0; 64]);
+    assert!(leaked.is_err(), "a packet of {leaked:?} bytes");
+}
+
 async fn gets_a_token(browser: Browser) {
     let lab = Lab::start(browser).await;
     // The page has a widget but works without it.
@@ -244,6 +278,18 @@ macro_rules! tests {
             #[ignore = "starts a real browser"]
             async fn waits_for_a_challenge_that_needs_no_click() {
                 Lab::start($browser).await.solves("/wait").await;
+            }
+
+            #[tokio::test]
+            #[ignore = "starts a real browser"]
+            async fn reports_the_status() {
+                super::reports_the_status($browser).await;
+            }
+
+            #[tokio::test]
+            #[ignore = "starts a real browser"]
+            async fn keeps_webrtc_behind_the_proxy() {
+                super::keeps_webrtc_behind_the_proxy($browser).await;
             }
 
             #[tokio::test]

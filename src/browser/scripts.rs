@@ -32,6 +32,10 @@ pub const HAS_FOCUS: &str = "document.hasFocus ? document.hasFocus() : true";
 /// That is exactly the state right after a challenge clears.
 pub const DOCUMENT_READY: &str = "document.readyState === 'complete' && !!document.body";
 
+/// The HTTP status of the document, or 0 if the browser does not tell.
+pub const RESPONSE_STATUS: &str =
+    "performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0";
+
 /// Whether a challenge is on the page. Also the loop condition of the solvers,
 /// so it must turn false once the challenge has cleared.
 pub static CHALLENGE_PRESENT: LazyLock<String> = LazyLock::new(|| {

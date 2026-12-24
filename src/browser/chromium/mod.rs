@@ -300,6 +300,9 @@ fn chrome_args(
             address.scheme,
             address.host_port()
         ));
+        // WebRTC would go past the proxy over UDP and tell any page the real
+        // IP. `--force-webrtc-ip-handling-policy` is ignored by Chrome.
+        args.push("--webrtc-ip-handling-policy=disable_non_proxied_udp".into());
     }
     let extra = extra.split_whitespace().filter(|arg| arg.starts_with("--"));
     args.extend(extra.map(str::to_string));
@@ -403,6 +406,7 @@ mod tests {
             assert_eq!(has(&args, "--headless=new"), headless);
             assert!(!args.iter().any(|arg| arg.starts_with("--user-agent")));
             assert!(!args.iter().any(|arg| arg.starts_with("--proxy-server")));
+            assert!(!args.iter().any(|arg| arg.contains("webrtc")));
         }
     }
 
@@ -435,6 +439,8 @@ mod tests {
             proxy.username = username.into();
             let args = args(&config, Some(&proxy), false, "");
             assert!(has(&args, "--proxy-server=socks5://[::1]:1080"), "{args:?}");
+            let webrtc = "--webrtc-ip-handling-policy=disable_non_proxied_udp";
+            assert!(has(&args, webrtc), "{args:?}");
         }
         // Chrome would drop an address it cannot read and go without a proxy.
         proxy.url = "nonsense".into();
