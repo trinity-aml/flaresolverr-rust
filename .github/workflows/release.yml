@@ -1,0 +1,136 @@
+name: Release
+
+# Pushing a version tag releases it. A run by hand releases a tag that already
+# exists, which also repairs a release that failed halfway. Nothing here ever
+# creates a tag.
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag, e.g. 1.0.0. Leave empty to use the tag selected above.'
+        required: false
+        type: string
+      draft:
+        description: 'Publish as a draft (review before it goes live)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Never let two runs publish the same tag at once.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      # A shallow clone has no tags.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Inputs go through the environment: pasted into the script, the name of a
+      # tag would be run as code.
+      - id: tag
+        name: Find the tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          tag=$INPUT_TAG
+          if [[ -z $tag ]]; then
+              [[ $REF_TYPE == tag ]] || fail "no tag given: select one instead of the branch $REF_NAME, or enter its name"
+              tag=$REF_NAME
+          fi
+          [[ $tag =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]] || fail "'$tag' is not a version"
+          sha=$(git rev-parse -q --verify "refs/tags/$tag^{commit}") ||
+              fail "tag '$tag' does not exist; create and push it first"
+
+          version=${tag#v}
+          package=$(git show "$sha:Cargo.toml" | awk -F'"' '/^version = / { print $2; exit }')
+          [[ $package == "$version" ]] || echo "::warning::Cargo.toml says $package, the tag $version"
+          # Semver spells a pre-release with a hyphen: 1.0.0-rc1.
+          prerelease=false
+          [[ $tag != *-* ]] || prerelease=true
+
+          {
+              echo "tag=$tag"
+              echo "sha=$sha"
+              echo "version=$version"
+              echo "prerelease=$prerelease"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # The commit of the tag, not the branch that this run was started from.
+  verify:
+    name: Verify
+    needs: resolve
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+      version: ${{ needs.resolve.outputs.version }}
+
+  release:
+    name: Publish
+    needs: [resolve, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: flaresolverr-*
+          path: dist
+          merge-multiple: true
+      # A wrong version would otherwise only show up in `GET /`, long after the
+      # release is public.
+      - name: Check the version
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          chmod +x dist/flaresolverr-linux-amd64
+          found=$(dist/flaresolverr-linux-amd64 -version)
+          echo "$found"
+          [[ $found == "flaresolverr $VERSION" ]] || { echo "::error::expected version $VERSION"; exit 1; }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum flaresolverr-* > SHA256SUMS && cat SHA256SUMS)
+
+          flags=()
+          [[ $PRERELEASE != true ]] || flags+=(--prerelease)
+          [[ $DRAFT != true ]] || flags+=(--draft)
+          # A second run replaces the files of the release that is there.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --clobber
+          else
+              gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes "${flags[@]}"
+          fi
+          gh release view "$TAG" --json url --jq .url

@@ -19,6 +19,9 @@ LOG_LEVEL=debug cargo test --test browser -- --ignored direct::clicks --nocaptur
 ./build-all.sh linux-amd64                   # static release binary in dist/, needs cargo-zigbuild and zig
 ```
 
+CI runs the format check, clippy with `-D warnings`, the tests without a browser and all builds. The release workflow
+calls it for the commit of the tag and publishes what it built. `build-all.sh` owns the list of platforms.
+
 `tests/browser.rs` needs no network: the test server is the proxy of the browsers and plays every site, including a
 fake Turnstile widget in closed shadow roots. Run it after any change below `src/browser/`. It cannot tell whether
 the real Cloudflare lets a browser through; that takes a protected site and somebody to look.

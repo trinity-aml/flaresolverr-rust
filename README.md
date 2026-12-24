@@ -84,6 +84,9 @@ curl -sS -X POST http://127.0.0.1:8191/v1 \
 
 Нужны `cargo-zigbuild` и `zig`. Версия берётся из `VERSION`, из тега git или из `Cargo.toml`.
 
+Релизы собирает GitHub Actions, когда отправлен тег с версией (`1.0.0`). Вручную: Actions → Release → Run workflow,
+затем выбрать тег в списке «Use workflow from» или вписать его в поле. Повторный запуск заменяет файлы релиза.
+
 ## systemd
 
 Unit [flaresolverr.service](flaresolverr.service) ждёт программу и `init.yaml` в `/opt/flaresolverr`:

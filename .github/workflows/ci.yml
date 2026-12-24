@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # The release workflow runs these same checks and publishes the binaries that
+  # they built.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to check out instead of the triggering one.
+        required: false
+        type: string
+      version:
+        description: Version to stamp into the binaries instead of the one in Cargo.toml.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTUP_TOOLCHAIN: 1.100.1
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      platforms: ${{ steps.platforms.outputs.names }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      # build-all.sh owns the list of platforms.
+      - id: platforms
+        name: List the platforms
+        run: |
+          set -euo pipefail
+          names=$(./build-all.sh --list | jq -Rnc '[inputs | split(" ")[0]]')
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Without the tests in tests/browser.rs, which need real browsers.
+      - run: cargo test --locked
+
+  build:
+    needs: check
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON(needs.check.outputs.platforms) }}
+    env:
+      NAME: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          target=$(./build-all.sh --list | awk -v name="$NAME" '$1 == name { print $2 }')
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$target"
+      - name: Install Zig
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet --no-deps --require-hashes -r .github/requirements.txt
+          zig=$("$RUNNER_TEMP/zig/bin/python" -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')/zig
+          "$zig" version
+          echo "ZIG=$zig" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/zig/bin/cargo-zigbuild" "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./build-all.sh "$NAME" || { tail -60 "target/platforms/log/$NAME.log"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flaresolverr-${{ matrix.name }}
+          path: dist/flaresolverr-*
+          if-no-files-found: error
+          retention-days: 7
