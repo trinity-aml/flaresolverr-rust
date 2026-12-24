@@ -8,9 +8,8 @@ use serde_json::{Value, json};
 
 use super::{
     client::Backend,
-    common::{post_form_url, scrub_user_agent},
+    common::{post_form_url, proves_clearance, scrub_user_agent},
     display::Display,
-    locale,
     orphan::kill_by_profile,
     proxy,
     proxy_auth::ProxyAuth,
@@ -104,7 +103,7 @@ impl Geckodriver {
         driver.wait_ready(session).await
     }
 
-    fn preferences(&self, language: Option<&str>) -> Value {
+    fn preferences(&self) -> Value {
         let mut prefs = json!({
             "dom.webdriver.enabled": false,
             "useAutomationExtension": false,
@@ -139,8 +138,8 @@ impl Geckodriver {
             prefs["permissions.default.image"] = 2.into();
             prefs["media.autoplay.default"] = 5.into();
         }
-        if let Some(language) = language {
-            prefs["intl.accept_languages"] = language.into();
+        if let Some(language) = &self.config.language {
+            prefs["intl.accept_languages"] = language.as_str().into();
         }
         if self.proxy.as_ref().is_some_and(Proxy::is_set) {
             // WebRTC would go past the proxy over UDP and tell any page the
@@ -150,7 +149,7 @@ impl Geckodriver {
         prefs
     }
 
-    fn capabilities(&self, headless: bool, language: Option<&str>, extra: &str) -> Result<Value> {
+    fn capabilities(&self, headless: bool, extra: &str) -> Result<Value> {
         let mut args: Vec<String> = Vec::new();
         if let Some(profile) = &self.profile {
             args.extend(["-profile".into(), profile.to_string_lossy().into_owned()]);
@@ -169,7 +168,7 @@ impl Geckodriver {
             "moz:firefoxOptions": {
                 "binary": self.config.browser_path,
                 "args": args,
-                "prefs": self.preferences(language),
+                "prefs": self.preferences(),
             },
         });
         if let Some(proxy) = self.proxy.as_ref().filter(|proxy| proxy.is_set()) {
@@ -263,13 +262,13 @@ impl Backend for Geckodriver {
         self.profile = Some(profile);
 
         let display = Display::prepare(self.config.headless).await?;
-        let (headless, envs) = (display.headless, display.envs());
+        let (headless, mut envs) = (display.headless, display.envs());
+        envs.extend(self.config.envs());
         self.display = Some(display);
         self.start_driver(envs).await?;
 
         let extra = std::env::var("FIREFOX_ARGS").unwrap_or_default();
-        let language = locale::from_env();
-        let capabilities = self.capabilities(headless, language.as_deref(), &extra)?;
+        let capabilities = self.capabilities(headless, &extra)?;
         tracing::debug!(
             browser = self.config.browser_path,
             headless,
@@ -421,7 +420,7 @@ impl Page for Geckodriver {
     /// an interactive challenge gets a click from time to time.
     async fn solve_challenge(&mut self) -> Result<()> {
         self.wiggle_mouse().await;
-        let mut clicks = 0;
+        let (mut clicks, mut passed) = (0, false);
         for attempt in 0..SOLVE_SECONDS {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if !self.challenge_present().await? {
@@ -432,6 +431,15 @@ impl Page for Geckodriver {
                 self.tick_checkbox().await;
             }
             if attempt % 5 == 4 {
+                // Between passing and the next page there is a moment with both,
+                // but not two in a row.
+                let cookies = self.session()?.cookies().await.unwrap_or_default();
+                if cookies.iter().any(|cookie| proves_clearance(&cookie.name)) {
+                    if passed {
+                        bail!("the challenge has passed, but no page has come after it");
+                    }
+                    passed = true;
+                }
                 self.wiggle_mouse().await;
             }
         }
@@ -482,6 +490,16 @@ impl Page for Geckodriver {
         }
         Ok(())
     }
+
+    async fn evaluate(&mut self, expression: &str) -> Result<Value> {
+        self.session()?.evaluate(expression).await
+    }
+
+    async fn click_widget(&mut self) -> Result<()> {
+        self.wiggle_mouse().await;
+        self.tick_checkbox().await;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -491,6 +509,7 @@ mod tests {
     fn backend(proxy: Option<Proxy>) -> Geckodriver {
         let config = BrowserConfig {
             browser_path: "/opt/firefox".into(),
+            language: Some("de-DE".into()),
             ..BrowserConfig::default()
         };
         let mut backend = Geckodriver::new(config, false, proxy);
@@ -502,8 +521,7 @@ mod tests {
     fn the_profile_and_the_arguments() {
         let mut backend = backend(None);
         let options = |b: &Geckodriver| {
-            b.capabilities(true, Some("de-DE"), " -foo  bar ").unwrap()["moz:firefoxOptions"]
-                .clone()
+            b.capabilities(true, " -foo  bar ").unwrap()["moz:firefoxOptions"].clone()
         };
         let got = options(&backend);
         assert_eq!(
@@ -530,7 +548,7 @@ mod tests {
             ..Proxy::default()
         };
         let got = backend(Some(proxy.clone()))
-            .capabilities(false, None, "")
+            .capabilities(false, "")
             .unwrap();
         assert_eq!(got["proxy"]["httpProxy"], "p.test:3128");
         assert_eq!(got["proxy"]["sslProxy"], "p.test:3128");
@@ -540,7 +558,7 @@ mod tests {
 
         proxy.username = "user".into();
         let got = backend(Some(proxy.clone()))
-            .capabilities(false, None, "")
+            .capabilities(false, "")
             .unwrap();
         assert_eq!(got["webSocketUrl"], true);
 
@@ -554,6 +572,6 @@ mod tests {
 
         // Going on without it would use the real IP.
         proxy.url = "p.test".into();
-        assert!(backend(Some(proxy)).capabilities(false, None, "").is_err());
+        assert!(backend(Some(proxy)).capabilities(false, "").is_err());
     }
 }

@@ -188,7 +188,7 @@ enum Field<'a> {
 }
 
 /// Every setting except `proxy`, in the order they are written.
-fn fields(config: &mut Config) -> [(&'static str, Field<'_>); 15] {
+fn fields(config: &mut Config) -> [(&'static str, Field<'_>); 17] {
     [
         ("host", Field::Text(&mut config.host)),
         ("port", Field::Port(&mut config.port)),
@@ -214,6 +214,14 @@ fn fields(config: &mut Config) -> [(&'static str, Field<'_>); 15] {
         (
             "startup_user_agent",
             Field::Text(&mut config.startup_user_agent),
+        ),
+        (
+            "browser_timezone",
+            Field::Text(&mut config.browser_timezone),
+        ),
+        (
+            "browser_language",
+            Field::Text(&mut config.browser_language),
         ),
         ("log_level", Field::Level(&mut config.log_level)),
         ("log_html", Field::Flag(&mut config.log_html)),
@@ -546,6 +554,8 @@ my_own_key: [1, {a: b}]
             chrome_for_testing_url: "https://example.com/cft".into(),
             headless: false,
             startup_user_agent: "Mozilla/5.0 (X11; Linux x86_64) #1".into(),
+            browser_timezone: "Europe/Berlin".into(),
+            browser_language: "de-DE".into(),
             log_level: LogLevel::Debug,
             log_html: true,
             disable_media: true,

@@ -7,10 +7,17 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use crate::browser::{BrowserConfig, Proxy, common::first_non_empty};
+use crate::browser::{BrowserConfig, Proxy, common::first_non_empty, locale};
 
 pub const DEFAULT_CHROME_FOR_TESTING_URL: &str =
     "https://googlechromelabs.github.io/chrome-for-testing";
+
+/// For the time zone and the language: whatever fits the browser's address.
+pub const AUTO: &str = "auto";
+
+pub fn is_auto(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case(AUTO)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
@@ -85,6 +92,9 @@ pub struct Config {
     pub chrome_for_testing_url: String,
     pub headless: bool,
     pub startup_user_agent: String,
+    /// Empty for that of the system, or [`AUTO`].
+    pub browser_timezone: String,
+    pub browser_language: String,
     pub log_level: LogLevel,
     pub log_html: bool,
     pub disable_media: bool,
@@ -106,6 +116,8 @@ impl Default for Config {
             chrome_for_testing_url: DEFAULT_CHROME_FOR_TESTING_URL.into(),
             headless: true,
             startup_user_agent: String::new(),
+            browser_timezone: String::new(),
+            browser_language: String::new(),
             log_level: LogLevel::Info,
             log_html: false,
             disable_media: false,
@@ -147,6 +159,8 @@ impl Config {
         text("DRIVER_CACHE_DIR", &mut self.driver_cache_dir);
         text("CHROME_FOR_TESTING_URL", &mut self.chrome_for_testing_url);
         text("STARTUP_USER_AGENT", &mut self.startup_user_agent);
+        text("BROWSER_TIMEZONE", &mut self.browser_timezone);
+        text("BROWSER_LANGUAGE", &mut self.browser_language);
 
         // Values that make no sense leave the setting as it was.
         for (name, target) in [
@@ -182,12 +196,23 @@ impl Config {
         }
     }
 
+    /// What is [`AUTO`] stays that of the system here.
     pub fn browser(&self) -> BrowserConfig {
+        let timezone = self.browser_timezone.trim();
         BrowserConfig {
             browser_path: self.browser_path.trim().to_string(),
             driver_path: self.driver_path.trim().to_string(),
             headless: self.headless,
             startup_user_agent: self.startup_user_agent.clone(),
+            timezone: match is_auto(timezone) {
+                true => String::new(),
+                false => timezone.to_string(),
+            },
+            language: match is_auto(&self.browser_language) {
+                true => None,
+                false => locale::accept_language(&self.browser_language),
+            }
+            .or_else(locale::from_env),
             log_html: self.log_html,
             debug_logging: self.log_level == LogLevel::Debug,
         }

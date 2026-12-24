@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use super::{
     client::Backend,
     common::{blocked_urls, chrome_arg_value, post_form_url, scrub_user_agent},
-    locale, orphan, proxy,
+    orphan, proxy,
     resolve::Page,
     scripts,
     targets::ClickTarget,
@@ -244,6 +244,14 @@ impl<E: Engine> Page for Chromium<E> {
         }
         Ok(())
     }
+
+    async fn evaluate(&mut self, expression: &str) -> Result<Value> {
+        self.engine.evaluate(expression).await
+    }
+
+    async fn click_widget(&mut self) -> Result<()> {
+        solver::click_widget(&self.engine).await
+    }
 }
 
 /// The command line of the browser. `extra` is `CHROME_ARGS`.
@@ -252,7 +260,6 @@ fn chrome_args(
     proxy: Option<&Proxy>,
     headless: bool,
     profile: &Path,
-    language: Option<&str>,
     extra: &str,
 ) -> Result<Vec<String>> {
     // Never add --no-zygote. The zygote is what reaps renderers when their page
@@ -282,7 +289,7 @@ fn chrome_args(
     } else if !cfg!(windows) {
         args.push("--window-position=-2400,-2400".into());
     }
-    if let Some(language) = language {
+    if let Some(language) = &config.language {
         args.push(format!("--accept-lang={language}"));
         args.push(format!("--lang={language}"));
     }
@@ -340,15 +347,7 @@ impl Profile {
         proxy: Option<&Proxy>,
         headless: bool,
     ) -> Result<Vec<String>> {
-        let language = locale::from_env();
-        chrome_args(
-            config,
-            proxy,
-            headless,
-            &self.dir,
-            language.as_deref(),
-            &extra_args(),
-        )
+        chrome_args(config, proxy, headless, &self.dir, &extra_args())
     }
 
     /// Kills whatever uses the profile, if it is ours; `false` if nothing did.
@@ -382,15 +381,7 @@ mod tests {
         headless: bool,
         extra: &str,
     ) -> Vec<String> {
-        chrome_args(
-            config,
-            proxy,
-            headless,
-            Path::new("/p"),
-            Some("de-DE"),
-            extra,
-        )
-        .unwrap()
+        chrome_args(config, proxy, headless, Path::new("/p"), extra).unwrap()
     }
 
     fn has(args: &[String], arg: &str) -> bool {
@@ -414,6 +405,7 @@ mod tests {
     fn settings_become_arguments() {
         let config = BrowserConfig {
             startup_user_agent: " UA/1 ".into(),
+            language: Some("de-DE".into()),
             ..BrowserConfig::default()
         };
         let args = args(&config, None, false, "--foo=1 bar  --baz");
@@ -444,7 +436,7 @@ mod tests {
         }
         // Chrome would drop an address it cannot read and go without a proxy.
         proxy.url = "nonsense".into();
-        let bad = chrome_args(&config, Some(&proxy), false, Path::new("/p"), None, "");
+        let bad = chrome_args(&config, Some(&proxy), false, Path::new("/p"), "");
         assert!(bad.is_err());
     }
 }

@@ -8,13 +8,14 @@ use async_trait::async_trait;
 use super::{
     chromium,
     client::launch,
+    country::Countries,
     drivers, find,
     geckodriver::Geckodriver,
     proxy,
-    types::{Client, Proxy},
+    types::{BrowserConfig, Client, Proxy},
 };
 use crate::{
-    config::{Backend, Config},
+    config::{Backend, Config, is_auto},
     ctx::Ctx,
 };
 
@@ -29,7 +30,31 @@ pub trait Factory: Send + Sync {
     ) -> Result<Arc<dyn Client>>;
 }
 
-pub struct Browsers;
+#[derive(Default)]
+pub struct Browsers {
+    countries: Countries,
+}
+
+impl Browsers {
+    /// The settings of a browser, with the time zone and the language of its
+    /// address if the config leaves them to it.
+    async fn settings(&self, config: &Config, proxy: Option<&Proxy>) -> BrowserConfig {
+        let mut browser = config.browser();
+        let timezone = is_auto(&config.browser_timezone);
+        let language = is_auto(&config.browser_language);
+        if (timezone || language)
+            && let Some(country) = self.countries.of(proxy).await
+        {
+            if timezone {
+                browser.timezone = country.timezone.into();
+            }
+            if language {
+                browser.language = Some(country.language.into());
+            }
+        }
+        browser
+    }
+}
 
 #[async_trait]
 impl Factory for Browsers {
@@ -49,9 +74,10 @@ impl Factory for Browsers {
             || find::firefox().is_some(),
         );
         tracing::debug!(backend = backend.name(), "selected browser backend");
+        let browser = ctx.run(self.settings(config, proxy)).await?;
         match backend {
-            Backend::Geckodriver => firefox(ctx, config, proxy.cloned()).await,
-            _ => chrome(ctx, config, proxy.cloned()).await,
+            Backend::Geckodriver => firefox(ctx, config, browser, proxy.cloned()).await,
+            _ => chrome(ctx, config, browser, proxy.cloned()).await,
         }
     }
 }
@@ -83,8 +109,12 @@ fn browser_path(config: &Config, find: fn() -> Option<PathBuf>) -> String {
     found.to_string_lossy().into_owned()
 }
 
-async fn firefox(ctx: &Ctx, config: &Config, proxy: Option<Proxy>) -> Result<Arc<dyn Client>> {
-    let mut browser = config.browser();
+async fn firefox(
+    ctx: &Ctx,
+    config: &Config,
+    mut browser: BrowserConfig,
+    proxy: Option<Proxy>,
+) -> Result<Arc<dyn Client>> {
     browser.browser_path = browser_path(config, find::firefox);
     if browser.browser_path.is_empty() {
         bail!("firefox/camoufox binary not found; set browser_path or install camoufox");
@@ -97,8 +127,12 @@ async fn firefox(ctx: &Ctx, config: &Config, proxy: Option<Proxy>) -> Result<Arc
     launch(ctx, Geckodriver::new(browser, config.disable_media, proxy)).await
 }
 
-async fn chrome(ctx: &Ctx, config: &Config, proxy: Option<Proxy>) -> Result<Arc<dyn Client>> {
-    let mut browser = config.browser();
+async fn chrome(
+    ctx: &Ctx,
+    config: &Config,
+    mut browser: BrowserConfig,
+    proxy: Option<Proxy>,
+) -> Result<Arc<dyn Client>> {
     browser.browser_path = browser_path(config, find::chrome);
     match ctx
         .run(drivers::chromedriver(config, &browser.browser_path))
@@ -166,7 +200,7 @@ mod tests {
             url: "proxy.example".into(),
             ..Proxy::default()
         };
-        let created = Browsers
+        let created = Browsers::default()
             .create(&Ctx::background(), &Config::default(), Some(&proxy))
             .await;
         let err = format!("{:#}", created.err().unwrap());

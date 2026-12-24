@@ -17,8 +17,28 @@ pub struct BrowserConfig {
     /// agent as overridden even when the value is the browser's own, and
     /// Cloudflare's managed challenge then loops.
     pub startup_user_agent: String,
+    /// An IANA name like `Europe/Berlin`. Empty for that of the system.
+    pub timezone: String,
+    /// A tag like `de-DE`.
+    pub language: Option<String>,
     pub log_html: bool,
     pub debug_logging: bool,
+}
+
+impl BrowserConfig {
+    /// For the environment of the browser or its driver.
+    pub fn envs(&self) -> Vec<(String, String)> {
+        let mut envs = Vec::new();
+        if !self.timezone.is_empty() {
+            envs.push(("TZ".into(), self.timezone.clone()));
+        }
+        // Chrome takes the language of its interface from here, and `Intl` in a
+        // page tells it. It should be the one that `navigator` tells.
+        if let Some(language) = &self.language {
+            envs.push(("LANGUAGE".into(), language.replace('-', "_")));
+        }
+        envs
+    }
 }
 
 /// `null` in a request means "not set", as it does for every other client of
@@ -31,7 +51,7 @@ where
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Proxy {
     #[serde(
@@ -169,6 +189,16 @@ pub struct Solution {
     pub turnstile_token: String,
 }
 
+/// A Turnstile widget to solve on its own.
+#[derive(Clone, Debug, Default)]
+pub struct Widget {
+    pub sitekey: String,
+    pub action: String,
+    pub cdata: String,
+    /// Another address of the widget's script, for tests.
+    pub api: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Request {
     pub url: String,
@@ -182,6 +212,8 @@ pub struct Request {
     pub disable_media: bool,
     pub tabs_till_verify: Option<i64>,
     pub log_html: bool,
+    /// Solve this at the address instead of visiting it.
+    pub widget: Option<Widget>,
 }
 
 #[derive(Clone, Debug, Default)]

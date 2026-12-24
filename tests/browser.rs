@@ -14,7 +14,7 @@ use axum::{
 };
 use flaresolverr::{
     browser::{
-        Client, Cookie, Proxy, Request, Resolved, chromium,
+        Client, Cookie, Proxy, Request, Resolved, Widget, chromium,
         client::launch,
         factory::{Browsers, Factory},
     },
@@ -42,8 +42,30 @@ const WIDGET: &str = r#"
     document.getElementById('widget').attachShadow({mode: 'closed'}).append(frame);
 </script>"#;
 
-/// The checkbox, in another one. Only a real click counts.
-const CHECKBOX: &str = r#"<body><div id="host"></div><script>
+/// The script of the widget. Like the real one it hears from its frames by one
+/// listener, and a second copy of it does nothing.
+const WIDGET_API: &str = r#"
+if (!window.turnstile) {
+    let done = () => {};
+    addEventListener('message', () => done());
+    window.turnstile = {render: (place, options) => {
+        done = () => options.callback('for ' + options.sitekey);
+        const frame = document.createElement('iframe');
+        frame.src = 'http://frame.test/challenges.cloudflare.com/widget';
+        frame.width = 300;
+        frame.height = 65;
+        const host = document.createElement('div');
+        host.attachShadow({mode: 'closed'}).append(frame);
+        document.querySelector(place).replaceChildren(host);
+    }};
+    if (window.renderWidget) renderWidget();
+}
+"#;
+
+/// The checkbox, in another one, and where it is in the real widget: on the left,
+/// half way down, or on the right in some languages. Only a real click counts.
+const CHECKBOX: &str = r#"<body style="margin: 0; padding: 22px 16px"><div id="host"></div><script>
+    if (/^(ar|fa|he)/.test(navigator.language)) document.documentElement.dir = 'rtl';
     const root = document.getElementById('host').attachShadow({mode: 'closed'});
     root.innerHTML = '<label><input type="checkbox"> Verify</label>';
     root.querySelector('input').addEventListener('click', event => {
@@ -64,7 +86,27 @@ fn site(request: &HttpRequest) -> Response {
     let cookies = cookies.and_then(|value| value.to_str().ok()).unwrap_or("");
     let host = request.uri().host().unwrap_or_default();
     match (host, request.uri().path()) {
+        ("frame.test", "/api.js") => {
+            ([(header::CONTENT_TYPE, "text/javascript")], WIDGET_API).into_response()
+        }
         ("frame.test", _) => Html(CHECKBOX).into_response(),
+        ("site.test", "/cdn-cgi/trace") => "h=site.test\nloc=XX\n".into_response(),
+        // A site without Cloudflare.
+        ("strict.test", "/login") => {
+            let policy = "script-src http://frame.test; frame-src http://frame.test";
+            let policy = [(header::CONTENT_SECURITY_POLICY, policy)];
+            let page = "<title>Login</title><script src=\"http://frame.test/api.js\"></script>";
+            (policy, Html(page)).into_response()
+        }
+        ("strict.test", _) => {
+            let policy = [(header::CONTENT_SECURITY_POLICY, "default-src 'none'")];
+            (
+                StatusCode::NOT_FOUND,
+                policy,
+                Html("<title>Nothing</title>"),
+            )
+                .into_response()
+        }
         ("site.test", "/turnstile") => Html(format!(
             r#"<title>Form</title>{WIDGET}<input type="hidden" name="cf-turnstile-response">
             <script>addEventListener('message', () => {{
@@ -72,6 +114,16 @@ fn site(request: &HttpRequest) -> Response {
             }})</script>"#
         ))
         .into_response(),
+        ("site.test", "/file") if cookies.contains("cf_clearance=ok") => {
+            let kind = [
+                (header::CONTENT_TYPE, "application/x-bittorrent"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"a.torrent\"",
+                ),
+            ];
+            (kind, "d8:announce0:e").into_response()
+        }
         ("site.test", _) if cookies.contains("cf_clearance=ok") => {
             Html("<title>Welcome</title><p>solved</p>").into_response()
         }
@@ -81,7 +133,7 @@ fn site(request: &HttpRequest) -> Response {
         ("site.test", "/button") => challenge(&format!(
             r#"<button onclick="if (event.isTrusted) {{ {PASS} }}">Verify you are human</button>"#
         )),
-        ("site.test", "/wait") => challenge(&format!(
+        ("site.test", "/wait" | "/file") => challenge(&format!(
             "<script>setTimeout(() => {{ {PASS} }}, 2000)</script>"
         )),
         ("site.test", "/hopeless") => challenge("<p>Checking your browser</p>"),
@@ -119,6 +171,10 @@ struct Lab {
 
 impl Lab {
     async fn start(browser: Browser) -> Lab {
+        Lab::start_in("", browser).await
+    }
+
+    async fn start_in(language: &str, browser: Browser) -> Lab {
         // `LOG_LEVEL=debug` shows what the browsers do.
         logging::install(Config::load().0.log_level);
         let log: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -136,6 +192,7 @@ impl Lab {
         tokio::spawn(async move { axum::serve(listener, app).await });
 
         let (ctx, mut config) = (Ctx::background(), Config::default());
+        config.browser_language = language.into();
         let client = match browser {
             Browser::Direct => {
                 let path = flaresolverr::browser::find::chrome().expect("Chrome is installed");
@@ -147,7 +204,9 @@ impl Lab {
                     Browser::Firefox => Backend::Geckodriver,
                     _ => Backend::Chromedriver,
                 };
-                Browsers.create(&ctx, &config, Some(&proxy)).await
+                Browsers::default()
+                    .create(&ctx, &config, Some(&proxy))
+                    .await
             }
         };
         let client = client.unwrap();
@@ -245,6 +304,57 @@ async fn gets_a_token(browser: Browser) {
     assert_eq!(clicked.unwrap().solution.turnstile_token, "token-1");
 }
 
+/// The browser saves the file, and the challenge stays on screen.
+async fn brings_the_cookies_from_a_download(browser: Browser) {
+    let lab = Lab::start(browser).await;
+    let got = lab.get("/file", |request| request.return_only_cookies = true);
+    let got = got.await;
+    // The browser is still good for the next request.
+    let next = lab.get("/", |_| {}).await;
+    lab.client.close().await;
+    let cookies = got.unwrap().solution.cookies;
+    assert!(cookies.iter().any(|cookie| cookie.name == "cf_clearance"));
+    assert!(next.unwrap().solution.response.contains("solved"));
+}
+
+/// Everything is the other way round there, the checkbox too.
+async fn clicks_a_challenge_in_hebrew(browser: Browser) {
+    let lab = Lab::start_in("he-IL", browser).await;
+    let widget = lab.get("/", |request| {
+        request.widget = Some(Widget {
+            sitekey: "0x1".into(),
+            api: Some("http://frame.test/api.js".into()),
+            ..Widget::default()
+        });
+    });
+    let widget = widget.await;
+    lab.solves("/widget").await;
+    assert_eq!(widget.unwrap().solution.turnstile_token, "for 0x1");
+}
+
+async fn solves_a_widget_on_its_own(browser: Browser) {
+    let lab = Lab::start(browser).await;
+    let widget = Widget {
+        sitekey: "0x1".into(),
+        api: Some("http://frame.test/api.js".into()),
+        ..Widget::default()
+    };
+    let on_strict_site = Some(widget.clone());
+    let got = lab.get("/hopeless", |request| request.widget = Some(widget));
+    let got = got.await;
+    let strict = lab.get("", |request| {
+        request.url = "http://strict.test/login".into();
+        request.widget = on_strict_site;
+    });
+    let strict = strict.await;
+    lab.client.close().await;
+    for got in [got, strict] {
+        assert_eq!(got.unwrap().solution.turnstile_token, "for 0x1");
+    }
+    let log = lab.log.lock().unwrap().join("\n");
+    assert!(!log.contains("/hopeless"), "{log}");
+}
+
 /// Chromium gives up early here, Firefox after its 30 seconds.
 async fn gives_up(browser: Browser) {
     let lab = Lab::start(browser).await;
@@ -296,6 +406,24 @@ macro_rules! tests {
             #[ignore = "starts a real browser"]
             async fn gets_a_token() {
                 super::gets_a_token($browser).await;
+            }
+
+            #[tokio::test]
+            #[ignore = "starts a real browser"]
+            async fn brings_the_cookies_from_a_download() {
+                super::brings_the_cookies_from_a_download($browser).await;
+            }
+
+            #[tokio::test]
+            #[ignore = "starts a real browser"]
+            async fn clicks_a_challenge_in_hebrew() {
+                super::clicks_a_challenge_in_hebrew($browser).await;
+            }
+
+            #[tokio::test]
+            #[ignore = "starts a real browser"]
+            async fn solves_a_widget_on_its_own() {
+                super::solves_a_widget_on_its_own($browser).await;
             }
 
             #[tokio::test]

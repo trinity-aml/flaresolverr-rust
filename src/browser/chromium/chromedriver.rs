@@ -108,7 +108,8 @@ impl Engine for Chromedriver {
         let display = Display::prepare(self.config.headless).await?;
         let display = self.display.insert(display);
         self.headless = display.headless;
-        let envs = display.envs();
+        let mut envs = display.envs();
+        envs.extend(self.config.envs());
         let args = profile.args(&self.config, self.proxy.as_ref(), self.headless)?;
         self.start_driver(&driver, envs).await?;
 

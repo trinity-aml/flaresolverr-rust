@@ -58,7 +58,7 @@ async fn run(config: Config) -> Result<()> {
     });
     // After a crash, what is left of the last run.
     tokio::task::spawn_blocking(flaresolverr::browser::transient::sweep_once);
-    let server = server::Server::new(config, Arc::new(Browsers));
+    let server = server::Server::new(config, Arc::new(Browsers::default()));
     server.run(listener, stop, hurry).await;
     Ok(())
 }

@@ -11,12 +11,19 @@ use url::Url;
 
 use crate::{
     api::{V1Request, V1Response},
-    browser::{Client, Request, Resolved, client::Closed, factory::Factory},
+    browser::{
+        Client, Proxy, Request, Resolved, Solution, Widget, client::Closed, factory::Factory,
+    },
     buildinfo::VERSION,
+    clearance::{Clearance, Clearances},
     config::{Config, choose_proxy},
     ctx::{Ctx, is_deadline},
+    forward::Clients,
     sessions::{NO_SESSION, Sessions},
 };
+
+const SOLVE_TURNSTILE: &str = "turnstile.solve";
+const MESSAGE_CACHED: &str = "Cookies from the cache.";
 
 const DEFAULT_TIMEOUT_MS: i64 = 60_000;
 
@@ -32,6 +39,8 @@ pub struct Service {
     user_agent: Mutex<String>,
     /// Browsers of single requests that are still closing.
     closing: TaskTracker,
+    pub(crate) clearances: Clearances,
+    pub(crate) clients: Clients,
 }
 
 impl Service {
@@ -42,6 +51,8 @@ impl Service {
             factory,
             user_agent: Mutex::default(),
             closing: TaskTracker::new(),
+            clearances: Clearances::default(),
+            clients: Clients::default(),
         }
     }
 
@@ -54,6 +65,8 @@ impl Service {
         *self.config.write().unwrap() = Arc::new(config);
         self.sessions.destroy_all().await;
         self.user_agent.lock().unwrap().clear();
+        // Another browser would have another user agent.
+        self.clearances.clear();
     }
 
     pub fn user_agent(&self) -> String {
@@ -129,7 +142,7 @@ impl Service {
                 true => Ok(ok("The session has been removed.")),
                 false => bail!(NO_SESSION),
             },
-            "request.get" | "request.post" => {
+            "request.get" | "request.post" | SOLVE_TURNSTILE => {
                 validate(request)?;
                 let resolved = self.resolve(ctx, request).await?;
                 let mut response = ok(&resolved.message);
@@ -142,12 +155,32 @@ impl Service {
 
     async fn resolve(&self, ctx: &Ctx, request: &V1Request) -> Result<Resolved> {
         let config = self.config();
-        let proxy = choose_proxy(request.proxy.as_ref(), config.proxy.as_ref());
+        let mut proxy = choose_proxy(request.proxy.as_ref(), config.proxy.as_ref());
+        let widget = (request.cmd == SOLVE_TURNSTILE).then(|| Widget {
+            sitekey: request.sitekey.trim().into(),
+            action: request.action.clone(),
+            cdata: request.cdata.clone(),
+            api: None,
+        });
+        // A session has cookies of its own.
+        let known = match request.use_cache && request.session.is_empty() {
+            true => self.clearances.get(&request.url, proxy.as_ref()),
+            false => None,
+        };
+        let mut cookies = request.cookies.clone();
+        if let Some(known) = known {
+            if wants_only_cookies(request) {
+                return Ok(from_cache(request, &known));
+            }
+            let missing = |name: &str| !request.cookies.iter().any(|own| own.name == name);
+            let known = known.cookies.iter().filter(|own| missing(&own.name));
+            cookies.extend(known.cloned());
+        }
         let page = Request {
             url: request.url.clone(),
             post: request.cmd == "request.post",
             post_data: request.post_data.clone(),
-            cookies: request.cookies.clone(),
+            cookies,
             max_timeout_ms: match request.max_timeout {
                 1.. => request.max_timeout,
                 _ => DEFAULT_TIMEOUT_MS,
@@ -158,6 +191,7 @@ impl Service {
             disable_media: request.disable_media.unwrap_or(config.disable_media),
             tabs_till_verify: request.tabs_till_verify,
             log_html: config.log_html,
+            widget,
         };
         let max_timeout_ms = page.max_timeout_ms;
 
@@ -176,13 +210,18 @@ impl Service {
             let session = self
                 .sessions
                 .get(ctx, &config, &request.session, proxy, ttl);
-            let browser = session.await?.browser().await?;
+            let session = session.await?;
+            // The one it was started with, whatever this request says.
+            proxy = session.proxy.clone();
+            let browser = session.browser().await?;
             started = Instant::now();
             browser.resolve(ctx, page).await
         };
         match resolved {
             Ok(resolved) => {
                 self.store_user_agent(&resolved.solution.user_agent);
+                self.clearances
+                    .store(&request.url, proxy.as_ref(), &resolved.solution);
                 Ok(resolved)
             }
             Err(err) if err.is::<Closed>() => bail!(NO_SESSION),
@@ -194,6 +233,36 @@ impl Service {
                 Err(anyhow!("Error solving the challenge. {reason}"))
             }
         }
+    }
+
+    /// Has a browser pass the challenge at `url`, for a request that does not
+    /// come from one. `stale` is what the site no longer accepts.
+    pub(crate) async fn clear(
+        &self,
+        ctx: &Ctx,
+        url: &Url,
+        proxy: Option<&Proxy>,
+        stale: Option<&Arc<Clearance>>,
+    ) -> Result<Arc<Clearance>> {
+        let find = || {
+            let known = self.clearances.get(url.as_str(), proxy);
+            known.filter(|known| !stale.is_some_and(|stale| Arc::ptr_eq(stale, known)))
+        };
+        let _turn = ctx.run(self.clearances.turn(url.as_str(), proxy)).await?;
+        if let Some(known) = find() {
+            return Ok(known);
+        }
+        let visit = V1Request {
+            cmd: "request.get".into(),
+            url: url.to_string(),
+            proxy: proxy.cloned(),
+            return_only_cookies: true,
+            ..V1Request::default()
+        };
+        self.resolve(ctx, &visit).await?;
+        find().context(
+            "The browser got in, but the site gave it no clearance cookie. Use request.get instead.",
+        )
     }
 
     fn store_user_agent(&self, value: &str) {
@@ -226,6 +295,27 @@ fn warn_removed(name: &str, present: bool) {
     }
 }
 
+/// Whether the cache can answer without a browser.
+fn wants_only_cookies(request: &V1Request) -> bool {
+    request.cmd == "request.get"
+        && request.return_only_cookies
+        && !request.return_screenshot
+        && request.tabs_till_verify.is_none()
+}
+
+fn from_cache(request: &V1Request, known: &Clearance) -> Resolved {
+    Resolved {
+        solution: Solution {
+            url: request.url.clone(),
+            status: 200,
+            user_agent: known.user_agent.clone(),
+            cookies: known.cookies.clone(),
+            ..Solution::default()
+        },
+        message: MESSAGE_CACHED.into(),
+    }
+}
+
 fn validate(request: &V1Request) -> Result<()> {
     if request.url.is_empty() {
         bail!(
@@ -238,6 +328,9 @@ fn validate(request: &V1Request) -> Result<()> {
     let url = Url::parse(&request.url).ok();
     if !url.is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()) {
         bail!("Request parameter 'url' must be an absolute http or https URL.");
+    }
+    if request.cmd == SOLVE_TURNSTILE && request.sitekey.trim().is_empty() {
+        bail!("Request parameter 'sitekey' is mandatory in '{SOLVE_TURNSTILE}' command.");
     }
     if request.cmd == "request.get" && !request.post_data.is_empty() {
         bail!("Cannot use 'postBody' when sending a GET request.");
@@ -268,7 +361,7 @@ fn timeout_message(max_timeout_ms: i64, elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{browser::Proxy, metrics, sessions::testing::FakeFactory};
+    use crate::{browser::Cookie, metrics, sessions::testing::FakeFactory};
 
     fn service(config: Config, factory: FakeFactory) -> (Service, Arc<FakeFactory>) {
         let factory = Arc::new(factory);
@@ -450,6 +543,108 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         service.close().await;
         assert_eq!(factory.closed(), [1]);
+    }
+
+    #[tokio::test]
+    async fn the_cache_is_used_only_when_asked_for() {
+        let factory = FakeFactory {
+            cookies: ["cf_clearance", "login"]
+                .map(|name| Cookie {
+                    name: name.into(),
+                    value: "solved".into(),
+                    ..Cookie::default()
+                })
+                .to_vec(),
+            ..FakeFactory::default()
+        };
+        let (service, factory) = service(Config::default(), factory);
+        let get = json!({"cmd": "request.get", "url": "http://x.test/"});
+        let with = |more: serde_json::Value| {
+            let mut command = get.clone();
+            let more = more.as_object().unwrap().clone();
+            command.as_object_mut().unwrap().extend(more);
+            command
+        };
+        let sent = |browser: usize| {
+            let browsers = factory.browsers.lock().unwrap();
+            let sent = browsers[browser].requests.lock().unwrap()[0].clone();
+            let cookies = sent
+                .cookies
+                .iter()
+                .map(|c| format!("{}={}", c.name, c.value));
+            cookies.collect::<Vec<_>>()
+        };
+        run(&service, get.clone()).await;
+        run(&service, get.clone()).await;
+        assert!(sent(1).is_empty());
+        let own = json!([{"name": "a", "value": "1"}]);
+        run(&service, with(json!({"useCache": true, "cookies": own}))).await;
+        assert_eq!(sent(2), ["a=1", "cf_clearance=solved"]);
+        let own = json!([{"name": "cf_clearance", "value": "own"}]);
+        run(&service, with(json!({"useCache": true, "cookies": own}))).await;
+        assert_eq!(sent(3), ["cf_clearance=own"]);
+
+        // For nothing but the cookies no browser is needed.
+        let only = json!({"useCache": true, "returnOnlyCookies": true});
+        let (status, response) = run(&service, with(only.clone())).await;
+        assert_eq!((status, response.message.as_str()), (200, MESSAGE_CACHED));
+        let solution = response.solution.unwrap();
+        assert_eq!((solution.cookies.len(), solution.status), (1, 200));
+        assert_eq!(solution.user_agent, "fake-ua");
+        assert_eq!(factory.launches.lock().unwrap().len(), 4);
+
+        service.apply_config(Config::default()).await;
+        run(&service, with(only)).await;
+        assert_eq!(factory.launches.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_session_solves_for_its_own_proxy() {
+        let factory = FakeFactory {
+            cookies: vec![Cookie {
+                name: "cf_clearance".into(),
+                ..Cookie::default()
+            }],
+            ..FakeFactory::default()
+        };
+        let (service, _) = service(Config::default(), factory);
+        let (url, proxy) = ("http://x.test/", |url: &str| json!({"url": url}));
+        let create =
+            json!({"cmd": "sessions.create", "session": "s", "proxy": proxy("http://a:1")});
+        run(&service, create).await;
+        let get =
+            json!({"cmd": "request.get", "session": "s", "url": url, "proxy": proxy("http://b:1")});
+        run(&service, get).await;
+        let known = |url_of_proxy: &str| {
+            let proxy: Proxy = serde_json::from_value(proxy(url_of_proxy)).unwrap();
+            service.clearances.get(url, Some(&proxy)).is_some()
+        };
+        assert!(known("http://a:1") && !known("http://b:1"));
+    }
+
+    #[tokio::test]
+    async fn a_widget_needs_a_sitekey() {
+        let (service, factory) = service(Config::default(), FakeFactory::default());
+        let mut command = json!({"cmd": "turnstile.solve", "url": "http://x.test/login"});
+        let (status, response) = run(&service, command.clone()).await;
+        assert_eq!(status, 500);
+        assert!(
+            response.message.contains("'sitekey'"),
+            "{}",
+            response.message
+        );
+        command["siteKey"] = "0x1".into();
+        command["cData"] = "c".into();
+        assert_eq!(run(&service, command).await.0, 200);
+        let browsers = factory.browsers.lock().unwrap();
+        let widget = browsers[0].requests.lock().unwrap()[0]
+            .widget
+            .clone()
+            .unwrap();
+        assert_eq!(
+            (widget.sitekey.as_str(), widget.cdata.as_str()),
+            ("0x1", "c")
+        );
     }
 
     #[tokio::test]

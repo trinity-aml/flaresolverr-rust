@@ -17,10 +17,11 @@ cargo test --lib sessions::                  # one module; a full test name runs
 cargo test --test browser -- --ignored       # real Chrome and Firefox, about a minute
 LOG_LEVEL=debug cargo test --test browser -- --ignored direct::clicks --nocapture
 ./build-all.sh linux-amd64                   # static release binary in dist/, needs cargo-zigbuild and zig
+docker build -t fsr . && .github/smoke-image.sh fsr    # Podman: build --format docker, ENGINE=podman
 ```
 
-CI runs the format check, clippy with `-D warnings`, the tests without a browser and all builds. The release workflow
-calls it for the commit of the tag and publishes what it built. `build-all.sh` owns the list of platforms.
+CI runs the format check, clippy with `-D warnings`, the tests without a browser, all builds and the smoke test of the
+image. The release workflow calls it for the commit of the tag and publishes what it built. `build-all.sh` owns the list of platforms.
 
 `tests/browser.rs` needs no network: the test server is the proxy of the browsers and plays every site, including a
 fake Turnstile widget in closed shadow roots. Run it after any change below `src/browser/`. It cannot tell whether
@@ -38,8 +39,15 @@ A `/v1` request goes `server` → `service` (commands, validation, error texts) 
   directly (only when there is no chromedriver). `chromium/solver.rs` works on `Engine`, so both solve alike.
 - `geckodriver::Geckodriver` for Firefox and Camoufox. It has its own, simpler solver.
 
+`turnstile.solve` runs through the same pipeline but opens no page of the site: `widget.rs` empties a quiet page of
+the host and renders the widget there.
+
 `w3c/` is the WebDriver client that both drivers share, `rpc.rs` the DevTools/BiDi websocket. `common.rs`,
 `targets.rs` and `js/` hold the challenge markers, the choice of what to click, and the page scripts.
+
+**Forwarding.** `server::forwarded` takes every request with `x-hostname` before the routes see it, whatever its path.
+`forward.rs` sends it with plain HTTP and asks for a browser only after a challenge; `clearance.rs` keeps the cookies of
+solved challenges for it and for `useCache`. `forward::refusal` tells a challenge from the site's own 403.
 
 **Cancellation.** `ctx.run(future)` cancels by dropping the future, on a timeout or when the client hangs up. So
 cleanup never runs inside it: `launch` and `Running` call `close`/`tidy` outside, with their own limits. A backend's
@@ -68,6 +76,11 @@ and closes all sessions; only host and port need a restart.
 - `--no-zygote` keeps every finished renderer alive (some 230 MB each). Do not add it.
 - `--disable-backgrounding-occluded-windows` is needed when Chrome is started directly: its window is off-screen, and
   pages would otherwise be hidden and never answer mouse events.
+- `js/widget.js` avoids `document.open()` and inline scripts: the first silences a widget script that the page has
+  loaded, the second is forbidden by the content policy of many sites. Both were seen on real pages.
+- A failed solve with `returnOnlyCookies` is a success if there is a clearance cookie: behind the challenge was a
+  file, and the browser keeps showing the challenge.
+- The feature `http2` of reqwest is needed for forwarding: Cloudflare turned away the same cookies over HTTP/1.1.
 - `CHALLENGE_SELECTORS` may only contain what disappears once a challenge is solved, because the check is also the
   end of the solver's loop.
 - The cache, the scratch directories and the owner file carry the name `flaresolverr-go` on purpose: both programs

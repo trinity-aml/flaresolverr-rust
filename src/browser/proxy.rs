@@ -84,6 +84,45 @@ pub fn validate(proxy: Option<&Proxy>) -> Result<()> {
     }
 }
 
+/// A proxy written as one URL, with the credentials in it.
+pub fn from_url(raw: &str) -> Result<Proxy> {
+    let address = parse(raw)?;
+    let rest = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let credentials = authority.rsplit_once('@').map_or("", |(own, _)| own);
+    let (username, password) = credentials.split_once(':').unwrap_or((credentials, ""));
+    let decode = |text: &str| {
+        let text = percent_encoding::percent_decode_str(text);
+        text.decode_utf8_lossy().into_owned()
+    };
+    Ok(Proxy {
+        url: format!("{}://{}", address.scheme, address.host_port()),
+        username: decode(username),
+        password: decode(password),
+    })
+}
+
+/// An HTTP client of our own that sends everything through `proxy`.
+pub fn http_client(proxy: Option<&Proxy>) -> Result<reqwest::ClientBuilder> {
+    let builder = reqwest::Client::builder();
+    let Some(proxy) = proxy.filter(|proxy| proxy.is_set()) else {
+        return Ok(builder);
+    };
+    let address = parse(&proxy.url)?;
+    // The proxy looks up the names, as it does for the browsers. With the plain
+    // schemes we would ask the DNS server of this machine.
+    let scheme = match address.scheme.as_str() {
+        "socks4" => "socks4a",
+        "socks5" => "socks5h",
+        scheme => scheme,
+    };
+    let mut own = reqwest::Proxy::all(format!("{scheme}://{}", address.host_port()))?;
+    if proxy.has_credentials() {
+        own = own.basic_auth(&proxy.username, &proxy.password);
+    }
+    Ok(builder.proxy(own))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

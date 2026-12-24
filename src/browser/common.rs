@@ -181,6 +181,12 @@ pub fn cookie_path(path: &str) -> &str {
     first_non_empty(&[path, "/"])
 }
 
+/// Whether a cookie of this name proves a solved challenge. Cloudflare's others
+/// come without one.
+pub fn proves_clearance(name: &str) -> bool {
+    name == "cf_clearance" || name.starts_with("__ddg")
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

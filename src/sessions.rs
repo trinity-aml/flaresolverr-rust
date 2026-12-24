@@ -24,8 +24,8 @@ type Started = Result<Arc<dyn Client>, String>;
 
 pub struct Session {
     pub id: String,
-    /// For a replacement once the session is too old.
-    proxy: Option<Proxy>,
+    /// Also for a replacement once the session is too old.
+    pub proxy: Option<Proxy>,
     created: Mutex<Instant>,
     browser: watch::Receiver<Option<Started>>,
 }
@@ -211,13 +211,14 @@ pub mod testing {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::browser::{Request, Resolved, Solution};
+    use crate::browser::{Cookie, Request, Resolved, Solution};
 
     #[derive(Default)]
     pub struct FakeBrowser {
         pub closed: AtomicUsize,
         pub requests: Mutex<Vec<Request>>,
         solve_time: Duration,
+        cookies: Vec<Cookie>,
     }
 
     #[async_trait]
@@ -235,6 +236,7 @@ pub mod testing {
                     url: req.url,
                     status: 200,
                     user_agent: "fake-ua".into(),
+                    cookies: self.cookies.clone(),
                     ..Solution::default()
                 },
                 message: "Challenge not detected!".into(),
@@ -249,6 +251,8 @@ pub mod testing {
     pub struct FakeFactory {
         pub start_time: Duration,
         pub solve_time: Duration,
+        /// What every browser brings back.
+        pub cookies: Vec<Cookie>,
         pub fails: Mutex<bool>,
         pub browsers: Mutex<Vec<Arc<FakeBrowser>>>,
         pub launches: Mutex<Vec<(Config, Option<Proxy>)>>,
@@ -282,6 +286,7 @@ pub mod testing {
             }
             let browser = Arc::new(FakeBrowser {
                 solve_time: self.solve_time,
+                cookies: self.cookies.clone(),
                 ..FakeBrowser::default()
             });
             self.browsers.lock().unwrap().push(browser.clone());

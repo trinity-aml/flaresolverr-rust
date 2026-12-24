@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    browser::Proxy,
-    config::{Backend, Config, DEFAULT_CHROME_FOR_TESTING_URL, LogLevel},
+    browser::{Proxy, locale::accept_language},
+    config::{Backend, Config, DEFAULT_CHROME_FOR_TESTING_URL, LogLevel, is_auto},
 };
 
 pub const PAGE: &str = include_str!("settings.html");
@@ -26,6 +26,8 @@ pub struct Settings {
     pub chrome_for_testing_url: String,
     pub headless: bool,
     pub startup_user_agent: String,
+    pub browser_timezone: String,
+    pub browser_language: String,
     pub log_level: String,
     #[serde(rename = "logHTML")]
     pub log_html: bool,
@@ -64,6 +66,8 @@ impl From<&Config> for Settings {
             chrome_for_testing_url: config.chrome_for_testing_url.clone(),
             headless: config.headless,
             startup_user_agent: config.startup_user_agent.clone(),
+            browser_timezone: config.browser_timezone.clone(),
+            browser_language: config.browser_language.clone(),
             log_level: config.log_level.name().into(),
             log_html: config.log_html,
             disable_media: config.disable_media,
@@ -105,6 +109,25 @@ impl Settings {
             bail!("chrome for testing url must be an absolute https URL");
         }
 
+        // Browsers take a name they do not know for UTC and say nothing.
+        let browser_timezone = text(&self.browser_timezone);
+        let is_name = |name: &str| {
+            name.split('/').all(|part| {
+                let allowed = |c: char| c.is_ascii_alphanumeric() || "_-+".contains(c);
+                !part.is_empty() && part.chars().all(allowed)
+            })
+        };
+        if !browser_timezone.is_empty() && !is_name(&browser_timezone) {
+            bail!("browser timezone must be a name like Europe/Berlin, or auto");
+        }
+        let browser_language = text(&self.browser_language);
+        if !browser_language.is_empty()
+            && !is_auto(&browser_language)
+            && accept_language(&browser_language).is_none()
+        {
+            bail!("browser language must be a tag like de-DE, or auto");
+        }
+
         let mut proxy = None;
         if !self.proxy_url.trim().is_empty() {
             let url = text(&self.proxy_url);
@@ -133,6 +156,8 @@ impl Settings {
             chrome_for_testing_url,
             headless: self.headless,
             startup_user_agent: text(&self.startup_user_agent),
+            browser_timezone,
+            browser_language,
             log_level: LogLevel::parse(&self.log_level).context("unsupported log level")?,
             log_html: self.log_html,
             disable_media: self.disable_media,
@@ -189,6 +214,8 @@ mod tests {
             driver_cache_dir: "/var/cache".into(),
             driver_auto_download: false,
             startup_user_agent: "UA/1".into(),
+            browser_timezone: "auto".into(),
+            browser_language: "de-DE".into(),
             log_level: "debug".into(),
             log_html: true,
             disable_media: true,
@@ -215,7 +242,7 @@ mod tests {
     #[test]
     fn invalid_settings_are_refused() {
         type Change = fn(&mut Settings);
-        let cases: [(Change, &str); 14] = [
+        let cases: [(Change, &str); 17] = [
             (|s| s.host = "  ".into(), "host is required"),
             (|s| s.port = 0, "port must be between"),
             (|s| s.port = -1, "port must be between"),
@@ -227,6 +254,9 @@ mod tests {
                 "https",
             ),
             (|s| s.chrome_for_testing_url = "/relative".into(), "https"),
+            (|s| s.browser_timezone = "Europe Berlin".into(), "timezone"),
+            (|s| s.browser_timezone = "/etc/passwd".into(), "timezone"),
+            (|s| s.browser_language = "german".into(), "language"),
             (|s| s.log_level = "chatty".into(), "log level"),
             (|s| s.browser_backend = "webkit".into(), "browser backend"),
             (|s| s.proxy_url = "proxy:3128".into(), "absolute URL"),

@@ -32,6 +32,7 @@ use crate::{
     buildinfo::VERSION,
     config::{self, Config},
     ctx::Ctx,
+    forward::{self, Call, Target},
     logging,
     metrics::Metrics,
     service::Service,
@@ -39,6 +40,7 @@ use crate::{
 };
 
 const MAX_V1_BODY: usize = 4 << 20;
+const MAX_FORWARDED_BODY: usize = 32 << 20;
 const MAX_SETTINGS_BODY: usize = 64 << 10;
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -86,6 +88,8 @@ impl Server {
             .route("/api/settings", any(settings_api))
             .route("/v1", any(v1))
             .fallback(|| async { error(StatusCode::NOT_FOUND, "Not Found") })
+            // Before the routes: a site has a /v1 and a / of its own.
+            .layer(middleware::from_fn_with_state(self.clone(), forwarded))
             .layer(middleware::from_fn(log_request))
             .with_state(self.clone())
     }
@@ -286,18 +290,63 @@ async fn log_request(request: Request, next: Next) -> Response {
         .extensions()
         .get::<SocketAddr>()
         .map(SocketAddr::to_string);
-    let (method, uri) = (request.method().clone(), request.uri().clone());
+    let method = request.method().clone();
+    let forwarded_to = request.headers().get(forward::HOSTNAME);
+    let forwarded_to =
+        forwarded_to.map(|host| String::from_utf8_lossy(host.as_bytes()).into_owned());
+    // What clients send to a site may be secret.
+    let url = match forwarded_to {
+        Some(_) => request.uri().path().to_string(),
+        None => request.uri().to_string(),
+    };
     let response = next.run(request).await;
-    if uri.path() != "/health" {
+    if url != "/health" {
         tracing::info!(
             remote_addr = peer.unwrap_or_default(),
             %method,
-            url = %uri,
+            url,
+            forwarded_to,
             status = response.status().as_u16(),
             "http request"
         );
     }
     response
+}
+
+async fn forwarded(State(server): State<Arc<Server>>, request: Request, next: Next) -> Response {
+    let target = match Target::of(request.headers(), request.uri()) {
+        None => return next.run(request).await,
+        Some(Err(err)) => return error(StatusCode::BAD_REQUEST, &format!("{err:#}")),
+        Some(Ok(target)) => target,
+    };
+    let (parts, body) = request.into_parts();
+    let Some(body) = read_body(body, MAX_FORWARDED_BODY).await else {
+        return error(StatusCode::BAD_REQUEST, "cannot read the request body");
+    };
+    let call = Call {
+        method: parts.method,
+        headers: parts.headers,
+        body: body.into(),
+    };
+
+    // As for `/v1`.
+    let cancel = server.abort.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let task = server.requests.spawn({
+        let server = server.clone();
+        async move {
+            let ctx = Ctx::with_cancel(cancel);
+            server.service.forward(&ctx, &target, &call).await
+        }
+    });
+    match task.await {
+        Ok(Ok(response)) => forward::answer(response),
+        Ok(Err(err)) => {
+            tracing::error!(err = format!("{err:#}"), "forwarding failed");
+            error(StatusCode::BAD_GATEWAY, &format!("{err:#}"))
+        }
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    }
 }
 
 async fn index(State(server): State<Arc<Server>>, method: Method) -> Response {
@@ -434,6 +483,30 @@ mod tests {
         let status = response.status().as_u16();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn a_request_for_another_site_is_never_ours() {
+        let site = Router::new().fallback(|request: Request| async move {
+            let line = format!("{} {}", request.method(), request.uri());
+            (StatusCode::IM_A_TEAPOT, line)
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, site).await });
+        let server = Server::new(Config::default(), Arc::new(FakeFactory::default()));
+        for path in ["/v1?a=1", "/settings", "/health"] {
+            let request = Request::builder().uri(path).header("x-hostname", &address);
+            let request = request.body(Body::empty()).unwrap();
+            let response = server.router().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, format!("GET {path}"));
+        }
+        let request = Request::builder().uri("/").header("x-hostname", "a b");
+        let request = request.body(Body::empty()).unwrap();
+        let response = server.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

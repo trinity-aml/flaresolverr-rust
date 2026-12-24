@@ -56,6 +56,18 @@ pub struct V1Request {
     #[serde(rename = "tabs_till_verify", deserialize_with = "whole")]
     pub tabs_till_verify: Option<i64>,
 
+    // Ours, not FlareSolverr's.
+    /// Start with the cookies of a challenge that was solved before.
+    #[serde(deserialize_with = "null_default")]
+    pub use_cache: bool,
+    /// The widget of `turnstile.solve`.
+    #[serde(alias = "siteKey", deserialize_with = "null_default")]
+    pub sitekey: String,
+    #[serde(deserialize_with = "null_default")]
+    pub action: String,
+    #[serde(alias = "cData", deserialize_with = "null_default")]
+    pub cdata: String,
+
     // Removed from FlareSolverr; they only produce a warning.
     pub headers: Option<Value>,
     pub user_agent: Option<Value>,

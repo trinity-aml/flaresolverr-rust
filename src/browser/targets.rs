@@ -192,8 +192,10 @@ pub fn auto_wait(relevant: &[ClickTarget]) -> Duration {
 }
 
 /// Where to click a target, in order. The checkbox of a challenge iframe is
-/// near its left edge, so an iframe is not clicked in the centre first.
-pub fn click_points(target: &ClickTarget) -> Vec<Point> {
+/// near its left edge, so an iframe is not clicked in the centre first. It is
+/// near the right one if the iframe is `mirrored`, for a language written from
+/// right to left; links are on the left then.
+pub fn click_points(target: &ClickTarget, mirrored: bool) -> Vec<Point> {
     let (left, top, width, height) = (target.left, target.top, target.width, target.height);
     let center = Point {
         x: left + width / 2.0,
@@ -206,14 +208,18 @@ pub fn click_points(target: &ClickTarget) -> Vec<Point> {
         };
         return vec![center, nudged];
     }
+    let from_edge = |distance: f64| match mirrored {
+        true => left + width - distance,
+        false => left + distance,
+    };
     vec![
         Point {
-            x: left + (width * 0.2).clamp(18.0, 42.0),
+            x: from_edge((width * 0.2).clamp(18.0, 42.0)),
             y: center.y,
         },
         center,
         Point {
-            x: left + (width * 0.33).max(28.0).min((width - 10.0).max(10.0)),
+            x: from_edge((width * 0.33).max(28.0).min((width - 10.0).max(10.0))),
             y: top + (height * 0.5).max(18.0).min((height - 6.0).max(6.0)),
         },
     ]
@@ -418,17 +424,24 @@ mod tests {
     }
 
     #[test]
-    fn an_iframe_is_clicked_near_its_left_edge_first() {
-        let points = click_points(&ClickTarget {
+    fn an_iframe_is_clicked_near_its_edge_first() {
+        let frame = ClickTarget {
             left: 100.0,
             top: 200.0,
             ..widget(300.0, 65.0)
-        });
+        };
+        let points = click_points(&frame, false);
         assert_eq!(points.len(), 3);
         assert_eq!(points[0], Point { x: 142.0, y: 232.5 });
         assert_eq!(points[1], Point { x: 250.0, y: 232.5 });
         assert_eq!(points[2], Point { x: 199.0, y: 232.5 });
-        assert_eq!(click_points(&checkbox())[0], Point { x: 12.0, y: 12.0 });
+        let points = click_points(&frame, true);
+        assert_eq!(points[0], Point { x: 358.0, y: 232.5 });
+        assert_eq!(points[2], Point { x: 301.0, y: 232.5 });
+        for mirrored in [false, true] {
+            let points = click_points(&checkbox(), mirrored);
+            assert_eq!(points[0], Point { x: 12.0, y: 12.0 });
+        }
     }
 
     #[test]

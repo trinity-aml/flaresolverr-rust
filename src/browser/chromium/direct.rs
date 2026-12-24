@@ -258,6 +258,7 @@ impl Engine for Direct {
         command
             .args(&args)
             .envs(display.envs())
+            .envs(self.config.envs())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

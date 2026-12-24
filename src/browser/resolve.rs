@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use serde_json::Value;
 
 use super::{
-    common::{ACCESS_DENIED_SELECTORS, ACCESS_DENIED_TITLES},
-    types::{Cookie, DocumentResponse, Request, Resolved, Solution},
+    common::{ACCESS_DENIED_SELECTORS, ACCESS_DENIED_TITLES, proves_clearance},
+    types::{Cookie, DocumentResponse, Request, Resolved, Solution, Widget},
+    widget,
 };
 
 /// What the pipeline needs from a backend.
@@ -40,6 +42,10 @@ pub trait Page: Send {
     /// request asked for it.
     async fn apply_turnstile_token(&mut self, req: &Request, solution: &mut Solution)
     -> Result<()>;
+    /// The value of a JavaScript expression in the page.
+    async fn evaluate(&mut self, expression: &str) -> Result<Value>;
+    /// Clicks the checkbox of the Turnstile widget on the page, if it has one.
+    async fn click_widget(&mut self) -> Result<()>;
 }
 
 /// The wording of the Python original; clients match on it.
@@ -104,9 +110,35 @@ async fn navigate(page: &mut dyn Page, req: &Request) -> Result<()> {
     Ok(())
 }
 
+async fn has_clearance(page: &mut dyn Page, url: &str) -> bool {
+    let cookies = page.cookies(url).await.unwrap_or_default();
+    cookies.iter().any(|cookie| proves_clearance(&cookie.name))
+}
+
+async fn solve_widget(page: &mut dyn Page, req: &Request, widget: &Widget) -> Result<Resolved> {
+    if let Err(err) = page.set_media_blocked(false).await {
+        tracing::debug!(err = format!("{err:#}"), "clear media block list failed");
+    }
+    let solution = Solution {
+        turnstile_token: widget::token(page, &req.url, widget).await?,
+        url: req.url.clone(),
+        status: 200,
+        user_agent: page.user_agent().await.context("read user agent")?,
+        cookies: page.cookies(&req.url).await.context("read cookies")?,
+        ..Solution::default()
+    };
+    Ok(Resolved {
+        solution,
+        message: MESSAGE_SOLVED.to_string(),
+    })
+}
+
 /// Navigates, solves a challenge if there is one, and reads the page.
 /// `log_html` is the backend's own setting; the request can also ask for it.
 pub async fn resolve_page(page: &mut dyn Page, req: &Request, log_html: bool) -> Result<Resolved> {
+    if let Some(widget) = &req.widget {
+        return solve_widget(page, req, widget).await;
+    }
     if let Err(err) = page.set_media_blocked(req.disable_media).await {
         tracing::debug!(err = format!("{err:#}"), "apply media block list failed");
     }
@@ -142,7 +174,14 @@ pub async fn resolve_page(page: &mut dyn Page, req: &Request, log_html: bool) ->
 
     let mut message = MESSAGE_NOT_DETECTED;
     if page.challenge_present().await.context("detect challenge")? {
-        page.solve_challenge().await.context("solve challenge")?;
+        if let Err(err) = page.solve_challenge().await {
+            // Behind it may be a file. Then the browser saves that and goes on
+            // showing the challenge, though it has passed.
+            if !req.return_only_cookies || !has_clearance(page, &req.url).await {
+                return Err(err.context("solve challenge"));
+            }
+            tracing::debug!("the challenge has passed, but there is no page behind it");
+        }
         message = MESSAGE_SOLVED;
     }
 
@@ -211,12 +250,16 @@ pub mod testing {
         pub denied: Option<&'static str>,
         pub challenge: bool,
         pub solve_fails: bool,
+        pub cookie: &'static str,
         pub response: Option<DocumentResponse>,
         pub response_fails: bool,
         pub not_ready_for: usize,
         pub ready_fails: bool,
         pub media_blocked: Vec<bool>,
         pub on_form_page_for: usize,
+        /// Where the browser ends up, and the state of the widget there.
+        pub host: &'static str,
+        pub widget: Value,
         /// For a page that is a whole backend, see `client`.
         pub start_time: Duration,
         pub solve_time: Duration,
@@ -276,7 +319,7 @@ pub mod testing {
         async fn cookies(&mut self, _: &str) -> Result<Vec<Cookie>> {
             self.calls.push("cookies");
             Ok(vec![Cookie {
-                name: "c".into(),
+                name: self.cookie.into(),
                 ..Cookie::default()
             }])
         }
@@ -315,15 +358,104 @@ pub mod testing {
             s.turnstile_token = "tok".into();
             Ok(())
         }
+        async fn evaluate(&mut self, script: &str) -> Result<Value> {
+            self.calls.push("evaluate");
+            Ok(match script.contains("renderWidget") {
+                true => self.host.into(),
+                false => self.widget.clone(),
+            })
+        }
+        async fn click_widget(&mut self) -> Result<()> {
+            self.calls.push("click_widget");
+            self.widget["token"] = "widget-token".into();
+            Ok(())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::{testing::FakePage, *};
 
     async fn run(page: &mut FakePage, req: Request) -> Result<Resolved> {
         resolve_page(page, &req, false).await
+    }
+
+    fn widget() -> (FakePage, Request) {
+        let page = FakePage {
+            host: "example.com",
+            widget: json!({"token": "", "error": "", "errors": 0}),
+            ..FakePage::default()
+        };
+        let request = Request {
+            url: "https://example.com/login?next=1".into(),
+            widget: Some(Widget::default()),
+            ..Request::default()
+        };
+        (page, request)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_widget_gets_a_click_if_it_does_not_pass_by_itself() {
+        let (mut page, request) = widget();
+        let got = run(&mut page, request.clone()).await.unwrap();
+        assert_eq!(got.solution.turnstile_token, "widget-token");
+        assert_eq!(got.solution.url, request.url);
+        assert_eq!(
+            (got.message.as_str(), page.count("click_widget")),
+            (MESSAGE_SOLVED, 1)
+        );
+        // The site itself is not what the caller asked for.
+        assert_eq!((page.count("navigate"), page.count("html")), (1, 0));
+
+        page.calls.clear();
+        run(&mut page, request).await.unwrap();
+        assert_eq!(page.count("click_widget"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_widget_that_cannot_work_is_an_error_at_once() {
+        let (mut page, request) = widget();
+        page.widget["error"] = "110200".into();
+        let err = run(&mut page, request.clone()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("110200"), "{err:#}");
+        page.host = "www.example.com";
+        let err = run(&mut page, request).await.unwrap_err();
+        assert!(format!("{err:#}").contains("www.example.com"), "{err:#}");
+        assert_eq!(page.count("click_widget"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_widget_that_may_not_load_is_tried_on_its_own_page() {
+        let (mut page, request) = widget();
+        page.widget["error"] = "no script".into();
+        let err = run(&mut page, request).await.unwrap_err();
+        assert!(format!("{err:#}").contains("does not let"), "{err:#}");
+        assert_eq!(page.count("navigate"), 2);
+    }
+
+    #[tokio::test]
+    async fn cookies_are_enough_when_a_file_is_behind_the_challenge() {
+        for (cookie, return_only_cookies, passes) in [
+            ("cf_clearance", true, true),
+            ("cf_clearance", false, false),
+            ("__cf_bm", true, false),
+        ] {
+            let mut page = FakePage {
+                challenge: true,
+                solve_fails: true,
+                cookie,
+                ..FakePage::default()
+            };
+            let request = Request {
+                return_only_cookies,
+                ..Request::default()
+            };
+            let got = run(&mut page, request).await;
+            assert_eq!(got.is_ok(), passes, "{cookie} {return_only_cookies}");
+        }
     }
 
     #[tokio::test]

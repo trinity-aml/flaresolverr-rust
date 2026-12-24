@@ -77,6 +77,31 @@ pub async fn turnstile_token(engine: &dyn Engine, tabs: i64) -> Result<String> {
     }
 }
 
+/// Clicks the widget's checkbox once and does not wait for what follows.
+pub async fn click_widget(engine: &dyn Engine) -> Result<()> {
+    wiggle_mouse(engine).await?;
+    match engine.tick_checkbox().await {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        // A patched Chrome sometimes finds the checkbox and cannot click it.
+        Err(err) => log_failure("checkbox", &err),
+    }
+    let Some(frame) = engine.challenge_frame().await? else {
+        tracing::debug!("the widget has not started yet");
+        return Ok(());
+    };
+    tracing::debug!(target = summarize(&frame), "clicking the widget");
+    let points = click_points(&frame, mirrored(engine).await);
+    click_at(engine, points[0]).await
+}
+
+/// Whether the challenge is in a language that is written from right to left. It
+/// takes the browser's; these are the ones that Cloudflare has a translation for.
+async fn mirrored(engine: &dyn Engine) -> bool {
+    let script = "/^(ar|fa|he)\\b/.test(navigator.language)";
+    evaluate(engine, script).await.unwrap_or(false)
+}
+
 async fn wait_gone(engine: &dyn Engine, budget: Duration) -> Result<bool> {
     let deadline = Instant::now() + budget;
     loop {
@@ -126,6 +151,7 @@ async fn click_verify(engine: &dyn Engine, tabs: i64) {
     if challenged && passed(engine).await {
         return;
     }
+    let mirrored = mirrored(engine).await;
     for (step, wanted) in [
         ("page checkbox", unticked as fn(&ClickTarget) -> bool),
         ("iframe", is_challenge_iframe),
@@ -133,7 +159,7 @@ async fn click_verify(engine: &dyn Engine, tabs: i64) {
     ] {
         for target in targets.iter().filter(|target| wanted(target)) {
             tracing::debug!(step, target = summarize(target), "clicking");
-            for point in click_points(target) {
+            for point in click_points(target, mirrored) {
                 match click_at(engine, point).await {
                     Ok(()) if cleared(engine, CLEAR_WAIT).await => return,
                     Ok(()) => {}
@@ -192,7 +218,8 @@ async fn click_tabbable(engine: &dyn Engine, tabs: i64, challenged: bool) -> Res
     if let Err(err) = engine.evaluate(&scripts::focus_target(target)).await {
         log_failure("focus", &err);
     }
-    click_at(engine, click_points(target)[0]).await?;
+    let points = click_points(target, mirrored(engine).await);
+    click_at(engine, points[0]).await?;
     Ok(true)
 }
 
@@ -301,6 +328,8 @@ mod tests {
         challenge: Mutex<bool>,
         /// The DevTools commands that press something.
         pressed: Mutex<Vec<String>>,
+        /// The widget, whose checkbox the driver then cannot click.
+        frame: Option<ClickTarget>,
     }
 
     impl FakePage {
@@ -308,6 +337,7 @@ mod tests {
             FakePage {
                 challenge: Mutex::new(challenge),
                 pressed: Mutex::default(),
+                frame: None,
             }
         }
     }
@@ -338,11 +368,12 @@ mod tests {
 
         async fn tick_checkbox(&self) -> Result<bool> {
             *self.challenge.lock().unwrap() = false;
+            anyhow::ensure!(self.frame.is_none(), "no element reference");
             Ok(false)
         }
 
         async fn challenge_frame(&self) -> Result<Option<ClickTarget>> {
-            Ok(None)
+            Ok(self.frame.clone())
         }
 
         async fn start(&mut self) -> Result<()> {
@@ -375,6 +406,14 @@ mod tests {
         let page = FakePage::new(true);
         click_verify(&page, 1).await;
         assert!(page.pressed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clicks_a_widget_whose_checkbox_the_driver_cannot_click() {
+        let mut page = FakePage::new(false);
+        page.frame = Some(ClickTarget::default());
+        click_widget(&page).await.unwrap();
+        assert_eq!(page.pressed.lock().unwrap().len(), 1);
     }
 
     /// The widget of a form is no challenge, and has to be clicked all the same.
